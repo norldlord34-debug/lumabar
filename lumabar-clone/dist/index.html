@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>lumabar</title>
+    <script>
+      // One-time showcase preset. The recovered bundle ships a solid bar and
+      // an older profile can carry a legacy style/size; match the 1.2.30
+      // glass showcase (iOS liquid glass, coloured widgets, dock at the
+      // bottom, default size for this screen) once. Later Settings changes
+      // are kept.
+      (function () {
+        try {
+          if (localStorage.getItem("lumabar-showcase-v3") === "1") return;
+          localStorage.setItem(
+            "ww-bar-style",
+            JSON.stringify({
+              state: {
+                style: "iosGlass",
+                clearTiles: "glass",
+                keepInRecordings: false,
+                widgetStyle: "color",
+              },
+              version: 2,
+            }),
+          );
+          localStorage.setItem("dock_edge", "bottom");
+          var sizeKey = "ww-dock-size";
+          var raw = localStorage.getItem(sizeKey);
+          var size = raw ? JSON.parse(raw) : { state: {}, version: 1 };
+          size.state = size.state || {};
+          size.state.size =
+            window.screen && window.screen.height >= 1440 ? 1 : 0.75;
+          size.version = 1;
+          localStorage.setItem(sizeKey, JSON.stringify(size));
+          localStorage.setItem("lumabar-showcase-v3", "1");
+        } catch (e) {}
+      })();
+    </script>
+    <script type="module" crossorigin src="/assets/index-DTrS_vj5-barclick11.js"></script>
+    <link rel="modulepreload" crossorigin href="/assets/dockEdgeStore-bDVyOMfy.js">
+    <link rel="modulepreload" crossorigin href="/assets/useDockDrag-NiG8jndm.js">
+    <link rel="stylesheet" crossorigin href="/assets/index-apBYfrzm.css">
+  <style id="lumabar-live-widget-fixes">
+/* Apps gallery card: the full app strip is 2,173px wide and blows out the
+   gallery flex row. Keep the card the same footprint as the other previews
+   and clip the strip to the rounded card. */
+.group.relative.flex-col.items-center:has([data-app-tile]){width:344px!important;max-width:344px!important;min-width:0!important}
+.group.relative.flex-col.items-center:has([data-app-tile])>.relative{width:344px!important;max-width:344px!important;min-width:0!important;overflow:hidden!important;border-radius:18px}
+</style>
+</head>
+
+  <body>
+    <div id="root"></div>
+  </body>
+</html>

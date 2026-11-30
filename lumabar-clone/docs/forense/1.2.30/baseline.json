@@ -1,0 +1,82 @@
+{
+  "generated_utc": "2026-11-29T14:47:19+00:00",
+  "platform": "Windows-11-10.0.26300-SP0",
+  "product_code": "{1E0F9822-679E-4764-8B09-8C6886E44E05}",
+  "frontend_version": "1.2.30",
+  "method": "SHA-256 of the artefacts as stored in the workspace; no binary is executed",
+  "verify": "python scripts/forensics/baseline.py --verify",
+  "artifacts": [
+    {
+      "label": "official_exe",
+      "path": "evidencia-1.2.30/lumabar-oficial-1.2.30.exe.bak",
+      "role": "unsigned 1.2.30 executable kept from the installer",
+      "bytes": 25895424,
+      "sha256": "0e79109155125a8640d7dcdb48bd619f7d43a26142c465e31bdd02ae8906eb02",
+      "available": true
+    },
+    {
+      "label": "official_msi",
+      "path": "lumabar-1.2.30-64-bit.msi",
+      "role": "official 1.2.30 installer",
+      "bytes": 10059776,
+      "sha256": "66ee8bf2f6ae5e67bbcd3851e963164f131cec64966c89a1b39e239a8f9c00cd",
+      "available": true
+    },
+    {
+      "label": "msi_1_2_29",
+      "path": "lumabar-1.2.29-64-bit.msi",
+      "role": "previous installer, kept for the diff",
+      "bytes": 9940992,
+      "sha256": "25f9adf0f4b2c0992d581808f5bb990c912164de75c3bbe621e7b3a7ab9483dd",
+      "available": true
+    },
+    {
+      "label": "original_js",
+      "path": "frontend-1.2.30/original/assets/index-DTrS_vj5.js",
+      "role": "pristine main bundle extracted from the official exe",
+      "bytes": 1487119,
+      "sha256": "99c8fb3f962f7112b5008b5e68f351ac15d0183c6c4195996d5d62e07f4abec0",
+      "available": true
+    },
+    {
+      "label": "original_css",
+      "path": "frontend-1.2.30/original/assets/index-apBYfrzm.css",
+      "role": "pristine stylesheet",
+      "bytes": 133513,
+      "sha256": "ed7c6780c96f69cdd985073de501d2668e30952b0b39cb1c8a39e12f13b2d513",
+      "available": true
+    },
+    {
+      "label": "patched_js",
+      "path": "lumabar-clone/dist/assets/index-DTrS_vj5-barclick11.js",
+      "role": "bundle the clone actually loads",
+      "bytes": 1490198,
+      "sha256": "6f9a2bc6660708431c7557ffc09f0eeabf7f2e4b034d1dce819f5f1749a46b52",
+      "available": true
+    },
+    {
+      "label": "patched_css",
+      "path": "lumabar-clone/dist/assets/index-apBYfrzm.css",
+      "role": "stylesheet the clone actually loads",
+      "bytes": 133565,
+      "sha256": "a8f30c3aa45f51a95241a5de03885b7b48d6696f4ae26a984548d7b09c408f3e",
+      "available": true
+    },
+    {
+      "label": "bundle_1_2_29",
+      "path": "lumabar-clone/dist-1.2.29-backup/assets/index-Cq3B5g79.js",
+      "role": "1.2.29 bundle backup",
+      "bytes": 1432763,
+      "sha256": "d27efcc2947cf1ec32af04250245b02ce09c82f0dcc2f782fcad8c0d267c1948",
+      "available": true
+    },
+    {
+      "label": "recovery_manifest",
+      "path": "frontend-1.2.30/recovery-manifest.json",
+      "role": "offsets and hashes of every asset recovered from the exe",
+      "bytes": 6737,
+      "sha256": "0fcb5942a559d271766c4caf01bb93b474c14df1903d5e35292bbb89dda28c49",
+      "available": true
+    }
+  ]
+}

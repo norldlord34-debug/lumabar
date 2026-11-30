@@ -10,9 +10,14 @@ yarn-error.log*
 
 # Large original dumps (> 100MB rejected by GitHub)
 lumabar-todo-extraido-fullstack.zip
-# Original infected binary
+# Original infected binary and its extracted copies: forensic evidence only,
+# never commit, ship or execute them.
 lumabar-1.2.29-64-bit.msi
 uninstall.log
+EXE/
+extracted/live-exe-extract/
+extracted/live-msi-extract/
+
 
 # System & IDE files
 .DS_Store
