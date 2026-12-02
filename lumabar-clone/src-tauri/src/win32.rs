@@ -1075,7 +1075,14 @@ pub fn update_dock_window_region(hwnd: HWND, headroom: i32, open: bool, dock_at_
                 let width = rect.right - rect.left;
                 let height = rect.bottom - rect.top;
                 if width > 0 && height > 0 {
-                    let clamped_headroom = headroom.min(height.saturating_sub(10)).max(0);
+                    // The frontend headroom also covers expanded/magnified
+                    // surfaces and can be larger than the actual bar top at
+                    // smaller dock sizes. Never let it hide the bar itself:
+                    // keep at least half of the window in the region.
+                    let minimum_visible = (height / 2).max(10);
+                    let clamped_headroom = headroom
+                        .min(height.saturating_sub(minimum_visible))
+                        .max(0);
                     let (y_top, y_bottom) = if !dock_at_top {
                         // Dock at bottom: dock pill occupies [headroom..height]
                         (clamped_headroom, height)

@@ -17,12 +17,14 @@ sites. This script patches, fail-fast, exactly the markers present in
 7. The glass layer covers the whole bar instead of each card.
 
 The 1.2.30 ``LBWidgetPanels`` injection and the bar-tile click wrapper have no
-call site in 1.2.31; they are intentionally not emitted. Three static additions
+call site in 1.2.31; they are intentionally not emitted. Four static additions
 complete the UI:
 
 - the one-time showcase bar preset;
 - the Apps gallery card width cap;
-- the dock's overflow-anchor opt-out.
+- the dock's overflow-anchor opt-out;
+- the dock overflow UI (edge fade, scroll buttons, persistent FIT), copied as
+  ``dist/dock-ui.js`` and linked from ``index.html``.
 
 Run after replacing ``dist/`` with the 1.2.31 assets:
 
@@ -193,6 +195,14 @@ APPS_STYLE = """<style id="lumabar-live-widget-fixes">
 </style>"""
 
 DOCK_OVERFLOW_RULE = '[data-dock-surface="bar"]>div{overflow-anchor:none}'
+
+# The stock bar hides its horizontal scrollbar. This same-origin script adds
+# the edge fade, scroll buttons and the persistent FIT mode. It is copied into
+# dist on every patch so a rebuild cannot silently lose the UI fix.
+DOCK_UI_SOURCE = ROOT / "scripts" / "dock-ui.js"
+DOCK_UI_TARGET = ROOT / "dist" / "dock-ui.js"
+DOCK_UI_TAG = '<script defer src="/dock-ui.js"></script>'
+DOCK_UI_MARKER = 'src="/dock-ui.js"'
 
 
 def entry() -> Path:
@@ -373,6 +383,25 @@ def patch_static() -> int:
         print(f"dock overflow anchor: patched in {css.name}")
     else:
         print("dock overflow anchor: already patched")
+
+    if not DOCK_UI_SOURCE.exists():
+        raise SystemExit(f"{DOCK_UI_SOURCE}: dock overflow UI source is missing")
+    source = DOCK_UI_SOURCE.read_text(encoding="utf-8")
+    if not DOCK_UI_TARGET.exists() or DOCK_UI_TARGET.read_text(encoding="utf-8") != source:
+        DOCK_UI_TARGET.write_text(source, encoding="utf-8", newline="\n")
+        print("dock overflow UI: copied")
+    else:
+        print("dock overflow UI: already copied")
+
+    html = index.read_text(encoding="utf-8")
+    if DOCK_UI_MARKER not in html:
+        if html.count("</head>") != 1:
+            raise SystemExit(f"{index}: expected one </head>")
+        html = html.replace("</head>", DOCK_UI_TAG + "\n</head>", 1)
+        index.write_text(html, encoding="utf-8", newline="\n")
+        print("dock overflow UI: linked")
+    else:
+        print("dock overflow UI: already linked")
     return 0
 
 
