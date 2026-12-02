@@ -23,7 +23,7 @@ complete the UI:
 - the one-time showcase bar preset;
 - the Apps gallery card width cap;
 - the dock's overflow-anchor opt-out;
-- the dock overflow UI (edge fade, scroll buttons, persistent FIT), copied as
+- the dock overflow UI (edge fade, scroll buttons), copied as
   ``dist/dock-ui.js`` and linked from ``index.html``.
 
 Run after replacing ``dist/`` with the 1.2.31 assets:
@@ -197,7 +197,7 @@ APPS_STYLE = """<style id="lumabar-live-widget-fixes">
 DOCK_OVERFLOW_RULE = '[data-dock-surface="bar"]>div{overflow-anchor:none}'
 
 # The stock bar hides its horizontal scrollbar. This same-origin script adds
-# the edge fade, scroll buttons and the persistent FIT mode. It is copied into
+# the edge fade and scroll buttons. It is copied into
 # dist on every patch so a rebuild cannot silently lose the UI fix.
 DOCK_UI_SOURCE = ROOT / "scripts" / "dock-ui.js"
 DOCK_UI_TARGET = ROOT / "dist" / "dock-ui.js"
