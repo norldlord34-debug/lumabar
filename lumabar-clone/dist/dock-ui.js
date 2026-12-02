@@ -17,7 +17,7 @@
 (() => {
   "use strict";
 
-  const FIT_KEY = "lumabar-dock-fit-v2";
+  const FIT_KEY = "lumabar-dock-fit-v3";
   const STYLE_ID = "lumabar-dock-overflow-style";
   const LEFT_ID = "lumabar-scroll-left";
   const RIGHT_ID = "lumabar-scroll-right";
@@ -34,17 +34,12 @@
 
   function readFit() {
     try {
-      const stored = localStorage.getItem(FIT_KEY);
-      if (stored === null) {
-        // v2 starts fitted so an overfull dock is readable on first launch.
-        // The old v1 key is intentionally ignored: it was created before FIT
-        // became the default and must not keep this build in scrolling mode.
-        localStorage.setItem(FIT_KEY, "1");
-        return true;
-      }
-      return stored === "1";
+      // FIT is opt-in: the stock Muuri row already lays items out in order and
+      // scrolls. Scaling it on startup shrinks the row's clip box and hides
+      // the last apps, so the original scrolling path is the default.
+      return localStorage.getItem(FIT_KEY) === "1";
     } catch {
-      return true;
+      return false;
     }
   }
 

@@ -115,7 +115,7 @@ The script applies only the edits that the shipped bundle still lacks:
 | Quick Toggles accepts a missing/partial radio payload and shows the available toggles | the two radio commands are asynchronous and can arrive separately |
 | Battery/clock style variants reuse their parent panel | the variants otherwise opened a blank popover |
 | Showcase preset, Apps card width and dock overflow anchor | static HTML/CSS additions with their own markers |
-| Dock overflow UI: edge fade, scroll arrows and persistent FIT | the stock bar scrolls horizontally but hides the scrollbar, so an overfull dock looked clipped; `scripts/dock-ui.js` adds the affordances and a `localStorage` fit mode |
+| Dock overflow UI: edge fade, scroll arrows and opt-in FIT | the stock bar scrolls horizontally but hides the scrollbar, so an overfull dock looked clipped; `scripts/dock-ui.js` adds the affordances. FIT is off by default so the stock Muuri scroll layout is untouched. |
 | Native dock region keeps at least half the window visible | the frontend headroom can exceed the bar top at smaller dock sizes and used to clip the top of the icons |
 
 The script is idempotent: a second run only prints `already patched`. If a
