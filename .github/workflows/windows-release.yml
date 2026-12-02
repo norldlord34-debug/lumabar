@@ -22,16 +22,18 @@ jobs:
       - name: Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: "lumabar-clone/src-tauri -> target"
 
-      - name: Install Tauri CLI
-        run: cargo install tauri-cli --version "^2" --locked
-
       - name: Build bundles
-        run: cargo tauri build --bundles nsis,msi
+        run: npx --yes @tauri-apps/cli@2.10.0 build --bundles nsis,msi
 
       - name: Stage portable exe and checksums
         shell: pwsh
