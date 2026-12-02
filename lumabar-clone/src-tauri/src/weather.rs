@@ -59,7 +59,13 @@ pub struct WeatherForecast {
 
 pub fn wmo_code_to_condition(code: u32, is_day: bool) -> (&'static str, &'static str) {
     match code {
-        0 => if is_day { ("Clear", "Clear") } else { ("Clear night", "Clear night") },
+        0 => {
+            if is_day {
+                ("Clear", "Clear")
+            } else {
+                ("Clear night", "Clear night")
+            }
+        }
         1 | 2 => ("Partly cloudy", "Partly cloudy"),
         3 => ("Overcast", "Overcast"),
         45 | 48 => ("Fog", "Fog"),
@@ -107,13 +113,33 @@ pub fn locate_by_ip() -> LocationInfo {
     if let Ok(resp) = client.get("http://ip-api.com/json/").send() {
         if let Ok(json) = resp.json::<serde_json::Value>() {
             if json.get("status").and_then(|s| s.as_str()) == Some("success") {
-                let city = json.get("city").and_then(|v| v.as_str()).unwrap_or("Local").to_string();
-                let region = json.get("regionName").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let country = json.get("country").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let country_code = json.get("countryCode").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let city = json
+                    .get("city")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Local")
+                    .to_string();
+                let region = json
+                    .get("regionName")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let country = json
+                    .get("country")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let country_code = json
+                    .get("countryCode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
                 let lat = json.get("lat").and_then(|v| v.as_f64()).unwrap_or(0.0);
                 let lon = json.get("lon").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let tz = json.get("timezone").and_then(|v| v.as_str()).unwrap_or("UTC").to_string();
+                let tz = json
+                    .get("timezone")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("UTC")
+                    .to_string();
 
                 let loc = LocationInfo {
                     name: city.clone(),
@@ -135,13 +161,36 @@ pub fn locate_by_ip() -> LocationInfo {
     // 2. Try ipapi.co as secondary fallback
     if let Ok(resp) = client.get("https://ipapi.co/json/").send() {
         if let Ok(json) = resp.json::<serde_json::Value>() {
-            let city = json.get("city").and_then(|v| v.as_str()).unwrap_or("Local").to_string();
-            let region = json.get("region").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let country = json.get("country_name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let country_code = json.get("country_code").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let city = json
+                .get("city")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Local")
+                .to_string();
+            let region = json
+                .get("region")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let country = json
+                .get("country_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let country_code = json
+                .get("country_code")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             let lat = json.get("latitude").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let lon = json.get("longitude").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let tz = json.get("timezone").and_then(|v| v.as_str()).unwrap_or("UTC").to_string();
+            let lon = json
+                .get("longitude")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let tz = json
+                .get("timezone")
+                .and_then(|v| v.as_str())
+                .unwrap_or("UTC")
+                .to_string();
 
             let loc = LocationInfo {
                 name: city.clone(),
@@ -198,13 +247,36 @@ pub fn search_places(query: &str) -> Vec<LocationInfo> {
             if let Some(arr) = json.get("results").and_then(|r| r.as_array()) {
                 let mut results = Vec::new();
                 for item in arr {
-                    let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let region = item.get("admin1").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let country = item.get("country").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let country_code = item.get("country_code").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let name = item
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let region = item
+                        .get("admin1")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let country = item
+                        .get("country")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let country_code = item
+                        .get("country_code")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
                     let lat = item.get("latitude").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    let lon = item.get("longitude").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    let tz = item.get("timezone").and_then(|v| v.as_str()).unwrap_or("UTC").to_string();
+                    let lon = item
+                        .get("longitude")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0);
+                    let tz = item
+                        .get("timezone")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("UTC")
+                        .to_string();
 
                     results.push(LocationInfo {
                         name: name.clone(),
@@ -259,12 +331,27 @@ pub fn get_weather(lat: f64, lon: f64) -> WeatherSnapshot {
     if let Ok(resp) = client.get(&url).send() {
         if let Ok(json) = resp.json::<serde_json::Value>() {
             if let Some(curr) = json.get("current") {
-                let temp = curr.get("temperature_2m").and_then(|v| v.as_f64()).unwrap_or(20.0);
-                let humidity = curr.get("relative_humidity_2m").and_then(|v| v.as_f64()).unwrap_or(50.0);
+                let temp = curr
+                    .get("temperature_2m")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(20.0);
+                let humidity = curr
+                    .get("relative_humidity_2m")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(50.0);
                 let is_day = curr.get("is_day").and_then(|v| v.as_i64()).unwrap_or(1) == 1;
-                let precip = curr.get("precipitation").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let code = curr.get("weather_code").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                let wind = curr.get("wind_speed_10m").and_then(|v| v.as_f64()).unwrap_or(5.0);
+                let precip = curr
+                    .get("precipitation")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                let code = curr
+                    .get("weather_code")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as u32;
+                let wind = curr
+                    .get("wind_speed_10m")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(5.0);
 
                 let (condition, label) = wmo_code_to_condition(code, is_day);
 
@@ -337,7 +424,10 @@ pub fn get_weather_forecast(lat: f64, lon: f64) -> WeatherForecast {
 
     if let Ok(resp) = client.get(&url).send() {
         if let Ok(json) = resp.json::<serde_json::Value>() {
-            let offset_secs = json.get("utc_offset_seconds").and_then(|v| v.as_i64()).unwrap_or(0);
+            let offset_secs = json
+                .get("utc_offset_seconds")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
 
             let mut days = Vec::new();
             if let Some(daily) = json.get("daily") {
@@ -350,12 +440,33 @@ pub fn get_weather_forecast(lat: f64, lon: f64) -> WeatherForecast {
 
                 if let Some(times) = times {
                     for i in 0..times.len() {
-                        let date = times.get(i).and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        let code = codes.and_then(|c| c.get(i)).and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                        let tmax = maxs.and_then(|m| m.get(i)).and_then(|v| v.as_f64()).unwrap_or(20.0);
-                        let tmin = mins.and_then(|m| m.get(i)).and_then(|v| v.as_f64()).unwrap_or(12.0);
-                        let sunrise = sunrises.and_then(|s| s.get(i)).and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        let sunset = sunsets.and_then(|s| s.get(i)).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let date = times
+                            .get(i)
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let code = codes
+                            .and_then(|c| c.get(i))
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0) as u32;
+                        let tmax = maxs
+                            .and_then(|m| m.get(i))
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(20.0);
+                        let tmin = mins
+                            .and_then(|m| m.get(i))
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(12.0);
+                        let sunrise = sunrises
+                            .and_then(|s| s.get(i))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let sunset = sunsets
+                            .and_then(|s| s.get(i))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
 
                         days.push(DayForecast {
                             date,
@@ -377,9 +488,19 @@ pub fn get_weather_forecast(lat: f64, lon: f64) -> WeatherForecast {
 
                 if let Some(times) = times {
                     for i in 0..times.len() {
-                        let time = times.get(i).and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        let temp = temps.and_then(|t| t.get(i)).and_then(|v| v.as_f64()).unwrap_or(20.0);
-                        let code = codes.and_then(|c| c.get(i)).and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                        let time = times
+                            .get(i)
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let temp = temps
+                            .and_then(|t| t.get(i))
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(20.0);
+                        let code = codes
+                            .and_then(|c| c.get(i))
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0) as u32;
 
                         hourly.push(HourlyForecast {
                             time,

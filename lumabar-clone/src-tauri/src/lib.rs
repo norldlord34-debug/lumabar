@@ -1,5 +1,6 @@
 pub mod ai_usage;
 pub mod audio;
+pub mod claude_local;
 pub mod commands;
 pub mod crypto;
 pub mod file_index;
@@ -11,14 +12,18 @@ pub mod jump_list;
 pub mod leetcode;
 pub mod media;
 pub mod network;
+pub mod official_data;
 pub mod overlay;
 pub mod radios;
+pub mod satellite;
 pub mod screen_time;
 pub mod secret;
 pub mod settings;
+pub mod signals;
+pub mod stocks;
 pub mod storage_scan;
-pub mod system;
 pub mod sysinfo_monitor;
+pub mod system;
 pub mod taskbar_badges;
 pub mod tray;
 pub mod tray_bar;
@@ -29,7 +34,13 @@ pub mod weather;
 pub mod whatsapp;
 pub mod win32;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{Emitter, Manager};
+
+/// Tracks whether the shared popover actually acquired focus. The official
+/// 1.2.31 dismisses it on click-away; hiding on a focus-loss before the first
+/// focus would close the panel during its initial `show()`.
+static POPOVER_HAD_FOCUS: AtomicBool = AtomicBool::new(false);
 
 /// Runtime diagnostic, inert unless `LUMABAR_SELFCHECK` is set.
 ///
@@ -166,12 +177,9 @@ fn maybe_run_selfcheck(app: tauri::AppHandle) {
                 "(() => { const t = document.body.innerText || ''; window.__TAURI_INTERNALS__.invoke('selfcheck_report', { msg: 'CAPS gallery inner=' + innerWidth + 'x' + innerHeight + ' dpr=' + devicePixelRatio + ' visibleText=' + t.replace(/\\s+/g, ' ').trim().length }).catch(() => {}); })()",
             );
             if let (Ok(pos), Ok(size)) = (pop.outer_position(), pop.outer_size()) {
-                if let Some(png) = win32::capture_screen_area(
-                    pos.x,
-                    pos.y,
-                    size.width as i32,
-                    size.height as i32,
-                ) {
+                if let Some(png) =
+                    win32::capture_screen_area(pos.x, pos.y, size.width as i32, size.height as i32)
+                {
                     let _ = std::fs::write(dir.join("gallery.png"), png);
                 }
                 if let Some(main) = app.get_webview_window("main") {
@@ -188,149 +196,154 @@ fn maybe_run_selfcheck(app: tauri::AppHandle) {
         }
     }
 
+    /// `LUMABAR_SELFCHECK=all`: open every gallery widget as a popover, one by one,
+    /// and report what it rendered. Diagnostic only.
+    fn all_widgets_sweep(app: &tauri::AppHandle) {
+        use std::time::Duration;
 
-/// `LUMABAR_SELFCHECK=all`: open every gallery widget as a popover, one by one,
-/// and report what it rendered. Diagnostic only.
-fn all_widgets_sweep(app: &tauri::AppHandle) {
-    use std::time::Duration;
+        const IDS: [&str; 111] = [
+            "clock",
+            "flipClock",
+            "clocks",
+            "weekStrip",
+            "worldTime",
+            "today",
+            "date",
+            "dayNumber",
+            "analogMinimal",
+            "segmentClock",
+            "clockWeather",
+            "dayProgress",
+            "monthProgress",
+            "yearProgress",
+            "dayTimeline",
+            "screenTime",
+            "pomodoro",
+            "timer",
+            "stopwatch",
+            "todos",
+            "notes",
+            "calendar",
+            "gmail",
+            "whatsapp",
+            "battery",
+            "batteryRing",
+            "batteryCore",
+            "batteryDots",
+            "batteryGauge",
+            "deviceBatteries",
+            "tray",
+            "inputLanguage",
+            "toggles",
+            "brightness",
+            "theme",
+            "showDesktop",
+            "notifications",
+            "keyboard",
+            "dnd",
+            "cpuChart",
+            "ramChart",
+            "topCpu",
+            "topRam",
+            "temps",
+            "networkChart",
+            "wallpaperGallery",
+            "apps",
+            "recent",
+            "trash",
+            "search",
+            "storage",
+            "screenshotCapture",
+            "media",
+            "audio",
+            "micControl",
+            "nowPlaying",
+            "nowPlayingMini",
+            "nowPlayingBar",
+            "githubActivity",
+            "githubUnread",
+            "githubOverview",
+            "leetcodeStats",
+            "terminal",
+            "supabaseProject",
+            "linearIssues",
+            "resendEmails",
+            "aiLimits",
+            "claudeUsage",
+            "claudePlan",
+            "chatgptUsage",
+            "geminiUsage",
+            "grokUsage",
+            "deepseekUsage",
+            "glmUsage",
+            "opencodeUsage",
+            "opencodePlan",
+            "cursorUsage",
+            "searchConsole",
+            "dataFastChart",
+            "plausibleStats",
+            "dubClicks",
+            "xProfile",
+            "socialTikTok",
+            "socialYouTube",
+            "socialInstagram",
+            "crypto",
+            "stockChart",
+            "stockWatchlist",
+            "currency",
+            "revenueTotal",
+            "revenuePolar",
+            "revenuePolarOverview",
+            "revenuePolarChart",
+            "revenueStripe",
+            "revenueStripeChart",
+            "revenueDodo",
+            "revenueDodoChart",
+            "revenueShopify",
+            "revenueShopifyChart",
+            "revenueLemonSqueezy",
+            "revenueLemonSqueezyChart",
+            "revenuePaddle",
+            "revenuePaddleChart",
+            "revenueGumroad",
+            "revenueGumroadChart",
+            "weather",
+            "weatherDetails",
+            "todayForecast",
+            "weatherStatus",
+            "hourly",
+            "sun",
+        ];
 
-    const IDS: [&str; 110] = [
-    "clock",
-    "flipClock",
-    "clocks",
-    "weekStrip",
-    "worldTime",
-    "today",
-    "date",
-    "dayNumber",
-    "analogMinimal",
-    "segmentClock",
-    "clockWeather",
-    "dayProgress",
-    "monthProgress",
-    "yearProgress",
-    "dayTimeline",
-    "screenTime",
-    "pomodoro",
-    "timer",
-    "stopwatch",
-    "todos",
-    "notes",
-    "calendar",
-    "gmail",
-    "whatsapp",
-    "battery",
-    "batteryRing",
-    "batteryCore",
-    "batteryDots",
-    "batteryGauge",
-    "deviceBatteries",
-    "tray",
-    "inputLanguage",
-    "toggles",
-    "brightness",
-    "theme",
-    "showDesktop",
-    "notifications",
-    "keyboard",
-    "dnd",
-    "cpuChart",
-    "ramChart",
-    "topCpu",
-    "topRam",
-    "temps",
-    "networkChart",
-    "wallpaperGallery",
-    "apps",
-    "recent",
-    "trash",
-    "search",
-    "storage",
-    "screenshotCapture",
-    "media",
-    "audio",
-    "micControl",
-    "nowPlaying",
-    "nowPlayingMini",
-    "nowPlayingBar",
-    "githubActivity",
-    "githubUnread",
-    "githubOverview",
-    "leetcodeStats",
-    "terminal",
-    "supabaseProject",
-    "linearIssues",
-    "resendEmails",
-    "aiLimits",
-    "claudeUsage",
-    "claudePlan",
-    "chatgptUsage",
-    "geminiUsage",
-    "grokUsage",
-    "deepseekUsage",
-    "glmUsage",
-    "opencodeUsage",
-    "opencodePlan",
-    "cursorUsage",
-    "searchConsole",
-    "dataFastChart",
-    "plausibleStats",
-    "dubClicks",
-    "xProfile",
-    "socialTikTok",
-    "socialYouTube",
-    "socialInstagram",
-    "crypto",
-    "stockChart",
-    "stockWatchlist",
-    "currency",
-    "revenueTotal",
-    "revenuePolar",
-    "revenuePolarChart",
-    "revenueStripe",
-    "revenueStripeChart",
-    "revenueDodo",
-    "revenueDodoChart",
-    "revenueShopify",
-    "revenueShopifyChart",
-    "revenueLemonSqueezy",
-    "revenueLemonSqueezyChart",
-    "revenuePaddle",
-    "revenuePaddleChart",
-    "revenueGumroad",
-    "revenueGumroadChart",
-    "weather",
-    "weatherDetails",
-    "todayForecast",
-    "weatherStatus",
-    "hourly",
-    "sun"
-    ];
+        std::thread::sleep(Duration::from_secs(4));
+        let dir = std::env::temp_dir().join("lumabar_all");
+        let _ = std::fs::create_dir_all(&dir);
 
-    std::thread::sleep(Duration::from_secs(4));
-    let dir = std::env::temp_dir().join("lumabar_all");
-    let _ = std::fs::create_dir_all(&dir);
-
-    for id in IDS {
-        if let Some(main) = app.get_webview_window("main") {
-            let _ = main.eval(&format!(
+        for id in IDS {
+            if let Some(main) = app.get_webview_window("main") {
+                let _ = main.eval(&format!(
                 "window.__TAURI_INTERNALS__.invoke('popover_show', {{kind:'widget:{id}', left: 240, barBase: 76, barAtTop: false, width: 400, height: 460, gap: 8, margin: 14, focus: false}}).catch(() => {{}});"
             ));
-        }
-        std::thread::sleep(Duration::from_millis(1100));
+            }
+            std::thread::sleep(Duration::from_millis(1100));
 
-        if let Some(pop) = app.get_webview_window("popover") {
-            let _ = pop.eval(&format!(
+            if let Some(pop) = app.get_webview_window("popover") {
+                let _ = pop.eval(&format!(
                 "(() => {{ const t = (document.body.innerText || '').replace(/\\s+/g, ' ').trim(); const im = [...document.images].filter(i => i.naturalWidth > 0).length; const cv = document.querySelectorAll('canvas').length; window.__TAURI_INTERNALS__.invoke('selfcheck_report', {{ msg: 'ALL {id}|inner=' + innerWidth + 'x' + innerHeight + '|n=' + t.length + '|img=' + im + '|cv=' + cv + '|' + t.slice(0, 70) }}).catch(() => {{}}); }})()"
             ));
-            if let (Ok(pos), Ok(size)) = (pop.outer_position(), pop.outer_size()) {
-                if let Some(png) = win32::capture_screen_area(pos.x, pos.y, size.width as i32, size.height as i32) {
-                    let _ = std::fs::write(dir.join(format!("{id}.png")), png);
+                if let (Ok(pos), Ok(size)) = (pop.outer_position(), pop.outer_size()) {
+                    if let Some(png) = win32::capture_screen_area(
+                        pos.x,
+                        pos.y,
+                        size.width as i32,
+                        size.height as i32,
+                    ) {
+                        let _ = std::fs::write(dir.join(format!("{id}.png")), png);
+                    }
                 }
             }
         }
     }
-}
 
     std::thread::spawn(move || {
         let report = |window: &tauri::WebviewWindow, tag: &str| {
@@ -359,10 +372,14 @@ fn all_widgets_sweep(app: &tauri::AppHandle) {
 
         if std::env::var("LUMABAR_SELFCHECK").as_deref() == Ok("capture") {
             capture_sweep(&app);
+            // Diagnostic runs must exit through Tauri, not be killed: the
+            // TaskbarGuard restores Explorer on the normal event-loop exit.
+            app.exit(0);
             return;
         }
         if std::env::var("LUMABAR_SELFCHECK").as_deref() == Ok("all") {
             all_widgets_sweep(&app);
+            app.exit(0);
             return;
         }
 
@@ -588,7 +605,6 @@ fn all_widgets_sweep(app: &tauri::AppHandle) {
     });
 }
 
-
 /// Ask the (hidden) popover webview for its real `devicePixelRatio` so the first
 /// popover is sized correctly instead of after the fact.
 pub fn report_popover_scale(app: tauri::AppHandle) {
@@ -619,6 +635,27 @@ pub fn configure_transparent_window(win: &tauri::WebviewWindow) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::UI::HiDpi::{
+            SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        };
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+        // Do not force one global DPR: each dock needs the native DPR of the
+        // monitor it lives on. A stale forced factor would defeat the
+        // per-monitor WebView zoom applied below.
+        if let Ok(args) = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS") {
+            let cleaned = args
+                .split_whitespace()
+                .filter(|arg| !arg.starts_with("--force-device-scale-factor"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", cleaned);
+        }
+    }
+
     // While lumabar runs it owns the shell's taskbar. This guard restores it
     // on every return from `run`, including an early failed startup.
     let _taskbar_guard = win32::TaskbarGuard;
@@ -628,7 +665,36 @@ pub fn run() {
         // native Explorer/desktop drag events into that contract. Positions
         // stay in physical pixels, which the dock converts with devicePixelRatio.
         .on_window_event(|window, event| {
-            if window.label() != "main" {
+            let label = window.label();
+            if label == "popover" {
+                match event {
+                    tauri::WindowEvent::Focused(true) => {
+                        POPOVER_HAD_FOCUS.store(true, Ordering::SeqCst);
+                    }
+                    tauri::WindowEvent::Focused(false) => {
+                        if POPOVER_HAD_FOCUS.swap(false, Ordering::SeqCst) {
+                            let is_capture = commands::POPOVER_STATE
+                                .lock()
+                                .map(|state| state.kind == "capture")
+                                .unwrap_or(false);
+                            if !is_capture {
+                                win32::clear_all_dwm_thumbnails();
+                                let app = window.app_handle();
+                                let _ = app.emit_to("popover", "popover-hidden", ());
+                                let _ = window.hide();
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let tauri::WindowEvent::Focused(true) = event {
+                if label == "main" || label.starts_with("dock-") {
+                    satellite::set_active(label);
+                    let _ = window.app_handle().emit("active-dock", label);
+                }
+            }
+            if label != "main" && !label.starts_with("dock-") {
                 return;
             }
             if let tauri::WindowEvent::DragDrop(drag) = event {
@@ -672,7 +738,7 @@ pub fn run() {
                     _ => None,
                 };
                 if let Some(payload) = payload {
-                    let _ = window.emit_to("main", "dock-drop", payload);
+                    let _ = window.emit("dock-drop", payload);
                 }
             }
         })
@@ -681,29 +747,69 @@ pub fn run() {
             #[cfg(target_os = "windows")]
             overlay::set_app_handle(handle.clone());
             hotkeys::start(handle.clone());
+            satellite::watch(handle.clone());
 
             if let Some(main_win) = handle.get_webview_window("main") {
                 configure_transparent_window(&main_win);
 
+                official_data::init();
+                signals::init();
+                std::thread::spawn(|| loop {
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                    official_data::sync_dock_monitor();
+                });
                 if let Ok(Some(monitor)) = main_win.current_monitor() {
                     let screen_size = monitor.size();
-                    let scale = monitor.scale_factor();
-                    let dock_w = (screen_size.width as f64 / scale).max(880.0);
-                    let dock_h = 95.0;
-                    let phys_h = (dock_h * scale).round() as i32;
+                    // Full-width dock whose per-monitor zoom keeps the page at
+                    // geometry from the monitor's real DPI; no fixed viewport size.
+                    let native = monitor.scale_factor();
+                    let zoom = official_data::dock_zoom(native);
+                    let (phys_w, phys_h) =
+                        official_data::dock_physical_size(screen_size.width, native);
                     let x = monitor.position().x;
                     let y = monitor.position().y + screen_size.height as i32 - phys_h;
-                    let _ = main_win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(dock_w, dock_h)));
-                    let _ = main_win.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(x, y)));
+                    let _ = main_win.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(
+                        phys_w as u32,
+                        phys_h as u32,
+                    )));
+                    let _ = main_win.set_position(tauri::Position::Physical(
+                        tauri::PhysicalPosition::new(x, y),
+                    ));
+                    // The setup callback runs before WebView2's controller is
+                    // ready; that early set_zoom is ignored. Reapply once the
+                    // page exists so the first dock also gets its DPR.
+                    let window = main_win.clone();
+                    std::thread::spawn(move || {
+                        // The webview controller becomes ready shortly after
+                        // setup; retry once so the first dock gets its DPR even
+                        // on a cold WebView2 start.
+                        for delay in [700u64, 1600] {
+                            std::thread::sleep(std::time::Duration::from_millis(delay));
+                            let _ = window.set_zoom(zoom);
+                        }
+                    });
                 }
+            }
+
+            // Restore per-screen docks after the main window is registered.
+            {
+                let app = handle.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                    satellite::sync(&app);
+                });
             }
 
             if let Some(popover) = handle.get_webview_window("popover") {
                 configure_transparent_window(&popover);
+                // The dock's per-monitor zoom must not resize the panels: keep
+                // the original 107% page zoom for them.
+                let _ = popover.set_zoom(official_data::POPOVER_ZOOM);
                 report_popover_scale(handle.clone());
             }
             if let Some(menu) = handle.get_webview_window("menu") {
                 configure_transparent_window(&menu);
+                let _ = menu.set_zoom(official_data::POPOVER_ZOOM);
             }
 
             // The dock tile subscribes to this event; without an initial
@@ -780,8 +886,8 @@ pub fn run() {
                                 .join(";");
                             if signature != last_devices {
                                 last_devices = signature;
-                                let _ = emitter
-                                    .emit("audio-devices-changed", serde_json::Value::Null);
+                                let _ =
+                                    emitter.emit("audio-devices-changed", serde_json::Value::Null);
                             }
                         }
 
@@ -826,8 +932,9 @@ pub fn run() {
                 let mut ticks: u32 = 0;
                 loop {
                     if win32::idle_seconds() < 300 {
-                        if let Some(app) = win32::foreground_app() {
-                            screen_time::record(&app);
+                        if let Some((app, path, title)) = win32::foreground_app_details() {
+                            screen_time::record(&app, &path);
+                            screen_time::record_title(&app, &title);
                         }
                     }
                     ticks = ticks.wrapping_add(1);
@@ -887,7 +994,8 @@ pub fn run() {
                                             .load(std::sync::atomic::Ordering::SeqCst)
                                             as f64
                                             * scale)
-                                            .round() as i32;
+                                            .round()
+                                            as i32;
                                         let headroom = headroom.clamp(0, (h - 16).max(0));
                                         let at_top = win32::DOCK_AT_TOP
                                             .load(std::sync::atomic::Ordering::SeqCst);
@@ -918,6 +1026,46 @@ pub fn run() {
                                 }
                             }
                         }
+                        std::thread::sleep(std::time::Duration::from_millis(700));
+                    }
+                });
+            }
+
+            // Satellites step aside on the monitor that hosts a fullscreen
+            // window, exactly like main. The main loop above keeps owning
+            // `dock-covered` and the glass signature; satellites only need the
+            // native hide/show transition.
+            {
+                let emitter = handle.clone();
+                std::thread::spawn(move || {
+                    use std::collections::{HashMap, HashSet};
+
+                    let mut covered: HashMap<String, bool> = HashMap::new();
+                    let mut hidden: HashSet<String> = HashSet::new();
+                    loop {
+                        let docks: Vec<(String, tauri::WebviewWindow)> = emitter
+                            .webview_windows()
+                            .into_iter()
+                            .filter(|(label, _)| label.starts_with("dock-"))
+                            .collect();
+                        let mut alive: HashSet<String> = HashSet::new();
+                        for (label, window) in docks {
+                            let Ok(hwnd) = window.hwnd() else { continue };
+                            let hwnd = hwnd.0 as win32::HWND;
+                            let is_covered = win32::foreground_covers_dock(hwnd);
+                            alive.insert(label.clone());
+                            if covered.insert(label.clone(), is_covered) == Some(is_covered) {
+                                continue;
+                            }
+                            if is_covered {
+                                win32::set_window_visible(hwnd, false);
+                                hidden.insert(label);
+                            } else if hidden.remove(&label) {
+                                win32::set_window_visible(hwnd, true);
+                            }
+                        }
+                        covered.retain(|label, _| alive.contains(label));
+                        hidden.retain(|label| alive.contains(label));
                         std::thread::sleep(std::time::Duration::from_millis(700));
                     }
                 });
@@ -991,6 +1139,21 @@ pub fn run() {
             if cmd == "pick_image_file" {
                 let bytes = win32::pick_image_file(0).unwrap_or_default();
                 invoke.resolver.resolve(tauri::ipc::Response::new(bytes));
+                return true;
+            }
+
+            if cmd == "stocks_connect" {
+                let payload = match invoke.message.payload() {
+                    tauri::ipc::InvokeBody::Json(v) => v.clone(),
+                    tauri::ipc::InvokeBody::Raw(_) => serde_json::Value::Null,
+                };
+                match commands::stocks_connect_command(&payload) {
+                    Ok(value) => invoke.resolver.resolve(value),
+                    // A rejected promise is what the stocks store turns into its
+                    // visible `connectError`; resolving `{connected:false}` was
+                    // silently indistinguishable from a successful connect.
+                    Err(message) => invoke.resolver.reject(message),
+                }
                 return true;
             }
 

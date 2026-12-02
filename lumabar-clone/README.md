@@ -92,7 +92,7 @@ its layout. Geometry is applied after `show()` and repeated for ~700 ms, because
 WebView2 ignores a resize that lands while the controller is still hidden (the
 first popover used to stay at the 420×380 default).
 
-`LUMABAR_SELFCHECK=all` opens all 110 widget popovers one by one and writes a
+`LUMABAR_SELFCHECK=all` opens all 111 widget popovers one by one and writes a
 PNG of each to `%TEMP%\lumabar_all`.
 
 `LUMABAR_SELFCHECK=capture` opens fourteen surfaces plus the gallery and writes
@@ -101,7 +101,7 @@ a PNG of each popover with the size it actually received to
 
 ### Frontend edits
 
-Most of the fixes that used to live in this clone are native in the 1.2.30
+Most of the fixes that used to live in this clone are native in the 1.2.31
 bundle: the null-temperature guard, the popover-safe `Ay` fallback, native
 popover sizes (`tT`), the bar-tile click wrapper, the media subscription,
 language boot and minimized-window filtering. `src-tauri/tests/bundle_patches.rs`
@@ -127,7 +127,7 @@ behind a lock, not a value the backend reports — `revenue_status` returns `[]`
 Removing it left an amount-less tile and cost another permanent patch to the
 minified bundle, which any frontend rebuild silently drops.
 
-Everything else — layout, styles, copy, the 110 widgets — is untouched.
+Everything else — layout, styles, copy, the 111 widgets — is untouched.
 
 ### Endpoints still present in the bundle
 
@@ -191,7 +191,7 @@ running. It reports only values it measures:
 - `GALLERY` — one row per card in the widget catalog, read from the card's own
   `[data-tone-scope]` node. A card that never mounted shows as a placeholder.
 
-Last run: 12 groups, **110/110 cards mounted, 0 placeholders, 0 uncaught errors**.
+Last run: 12 groups, **111/111 cards mounted, 0 placeholders, 0 uncaught errors**.
 Without the variable the code does nothing.
 
 The installers and the executable are **unsigned**, so SmartScreen will warn.
@@ -220,8 +220,10 @@ lumabar-clone/
 - No Rust source exists for the original; the backend is a reconstruction, not a
   decompilation. Behaviour is matched where the evidence allows.
 - Runtime verification covered the dock (431 nodes) and every card in the widget
-  gallery (110/110 mounted, 0 placeholders, 0 uncaught errors), plus the raw IPC
-  payloads and the temperature widget. No screenshots were taken.
+  gallery (111/111 mounted, 0 uncaught errors) in debug and release, plus the raw
+  IPC payloads and the temperature widget. GDI captures of the transparent
+  windows were discarded because they showed the desktop behind them; no valid
+  before/after screenshots exist.
 - The eight `widget:<id>` popovers render the gallery component at their tile
   size. 1.2.30 computes fixed sizes natively (`tT`), and `bundle_patches.rs`
   checks that table; the patch script does not rewrite it.

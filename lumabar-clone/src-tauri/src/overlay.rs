@@ -114,8 +114,8 @@ pub fn decode_png_data_url_to_pbgra(data_url: &str) -> Option<(i32, i32, Vec<u8>
 #[cfg(not(test))]
 mod win32_overlay {
     use super::*;
-    use std::sync::Once;
     use crate::win32::{to_wide, BOOL, HANDLE, HDC, HICON, POINT};
+    use std::sync::Once;
 
     const WM_TIMER: u32 = 0x0113;
     const GHOST_TIMER_ID: usize = 1;
@@ -221,12 +221,21 @@ mod win32_overlay {
             lpParam: *mut std::ffi::c_void,
         ) -> HWND;
         fn DefWindowProcW(hWnd: HWND, Msg: u32, wParam: usize, lParam: isize) -> isize;
-        fn GetMessageW(lpMsg: *mut MSG, hWnd: HWND, wMsgFilterMin: u32, wMsgFilterMax: u32) -> BOOL;
+        fn GetMessageW(lpMsg: *mut MSG, hWnd: HWND, wMsgFilterMin: u32, wMsgFilterMax: u32)
+            -> BOOL;
         fn TranslateMessage(lpMsg: *const MSG) -> BOOL;
         fn DispatchMessageW(lpMsg: *const MSG) -> isize;
         fn PostMessageW(hWnd: HWND, Msg: u32, wParam: usize, lParam: isize) -> BOOL;
         fn ShowWindow(hWnd: HWND, nCmdShow: i32) -> BOOL;
-        fn SetWindowPos(hWnd: HWND, hWndInsertAfter: HWND, X: i32, Y: i32, cx: i32, cy: i32, uFlags: u32) -> BOOL;
+        fn SetWindowPos(
+            hWnd: HWND,
+            hWndInsertAfter: HWND,
+            X: i32,
+            Y: i32,
+            cx: i32,
+            cy: i32,
+            uFlags: u32,
+        ) -> BOOL;
         fn UpdateLayeredWindow(
             hWnd: HWND,
             hdcDst: HDC,
@@ -269,7 +278,11 @@ mod win32_overlay {
     static OVERLAY_ONCE: Once = Once::new();
 
     unsafe fn render_bitmap_to_layered_hwnd(hwnd: HWND, x: i32, y: i32, bmp: &BitmapData) {
-        if hwnd == 0 || bmp.width <= 0 || bmp.height <= 0 || bmp.pbgra.len() < (bmp.width * bmp.height * 4) as usize {
+        if hwnd == 0
+            || bmp.width <= 0
+            || bmp.height <= 0
+            || bmp.pbgra.len() < (bmp.width * bmp.height * 4) as usize
+        {
             return;
         }
         let screen_dc = GetDC(0);
@@ -321,15 +334,7 @@ mod win32_overlay {
                 alpha_format: AC_SRC_ALPHA,
             };
             let _ = UpdateLayeredWindow(
-                hwnd,
-                screen_dc,
-                &pt_dst,
-                &sz,
-                mem_dc,
-                &pt_src,
-                0,
-                &blend,
-                ULW_ALPHA,
+                hwnd, screen_dc, &pt_dst, &sz, mem_dc, &pt_src, 0, &blend, ULW_ALPHA,
             );
             SelectObject(mem_dc, old_obj);
             DeleteObject(hbitmap);
@@ -581,13 +586,14 @@ mod win32_overlay {
 /// Show or update the floating hover pill label window at physical `(x, y)`.
 pub fn show_hover_label(image_data_url: Option<&str>, x: i32, y: i32) {
     win32_overlay::ensure_started();
-    let bitmap = image_data_url
-        .and_then(decode_png_data_url_to_pbgra)
-        .map(|(width, height, pbgra)| BitmapData {
-            width,
-            height,
-            pbgra,
-        });
+    let bitmap =
+        image_data_url
+            .and_then(decode_png_data_url_to_pbgra)
+            .map(|(width, height, pbgra)| BitmapData {
+                width,
+                height,
+                pbgra,
+            });
     if let Ok(mut st) = HOVER_STATE.lock() {
         st.visible = bitmap.is_some();
         st.x = x;
@@ -606,12 +612,7 @@ pub fn hide_hover_label() {
 }
 
 /// Show the floating drag ghost overlay following the cursor with `(hot_x, hot_y)` hotspot.
-pub fn show_drag_ghost(
-    normal_url: Option<&str>,
-    remove_url: Option<&str>,
-    hot_x: i32,
-    hot_y: i32,
-) {
+pub fn show_drag_ghost(normal_url: Option<&str>, remove_url: Option<&str>, hot_x: i32, hot_y: i32) {
     win32_overlay::ensure_started();
     let normal = normal_url
         .and_then(decode_png_data_url_to_pbgra)
@@ -666,7 +667,13 @@ mod tests {
         let up = build_drag_ghost_event("up", 645, 900);
         let mv_json = serde_json::to_value(mv).unwrap();
         let up_json = serde_json::to_value(up).unwrap();
-        assert_eq!(mv_json, serde_json::json!({ "kind": "move", "x": 640, "y": 1010 }));
-        assert_eq!(up_json, serde_json::json!({ "kind": "up", "x": 645, "y": 900 }));
+        assert_eq!(
+            mv_json,
+            serde_json::json!({ "kind": "move", "x": 640, "y": 1010 })
+        );
+        assert_eq!(
+            up_json,
+            serde_json::json!({ "kind": "up", "x": 645, "y": 900 })
+        );
     }
 }

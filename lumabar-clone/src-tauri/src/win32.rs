@@ -29,6 +29,20 @@ const CLSID_SHELL_LINK: GUID = GUID {
     data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
 };
 
+const IID_ISHELL_FOLDER: GUID = GUID {
+    data1: 0x0002_14E6,
+    data2: 0x0000,
+    data3: 0x0000,
+    data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+};
+
+const IID_IDATA_OBJECT: GUID = GUID {
+    data1: 0x0000_010E,
+    data2: 0x0000,
+    data3: 0x0000,
+    data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+};
+
 const IID_ISHELL_LINK_W: GUID = GUID {
     data1: 0x0002_14F9,
     data2: 0x0000,
@@ -213,6 +227,112 @@ impl Default for MONITORINFO {
 
 pub const MONITOR_DEFAULTTONEAREST: u32 = 0x00000002;
 
+#[repr(C)]
+#[derive(Default, Copy, Clone)]
+struct LUID {
+    low_part: u32,
+    high_part: i32,
+}
+
+#[repr(C)]
+#[derive(Default, Copy, Clone)]
+struct DISPLAYCONFIG_RATIONAL {
+    numerator: u32,
+    denominator: u32,
+}
+
+#[repr(C)]
+#[derive(Default, Copy, Clone)]
+struct DISPLAYCONFIG_PATH_SOURCE_INFO {
+    adapter_id: LUID,
+    id: u32,
+    mode_info_idx: u32,
+    status_flags: u32,
+}
+
+#[repr(C)]
+#[derive(Default, Copy, Clone)]
+struct DISPLAYCONFIG_PATH_TARGET_INFO {
+    adapter_id: LUID,
+    id: u32,
+    mode_info_idx: u32,
+    output_technology: u32,
+    rotation: u32,
+    scaling: u32,
+    refresh_rate: DISPLAYCONFIG_RATIONAL,
+    scan_line_ordering: u32,
+    target_available: i32,
+    status_flags: u32,
+}
+
+#[repr(C)]
+#[derive(Default, Copy, Clone)]
+struct DISPLAYCONFIG_PATH_INFO {
+    source_info: DISPLAYCONFIG_PATH_SOURCE_INFO,
+    target_info: DISPLAYCONFIG_PATH_TARGET_INFO,
+    flags: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct DISPLAYCONFIG_MODE_INFO {
+    bytes: [u8; 64],
+}
+
+impl Default for DISPLAYCONFIG_MODE_INFO {
+    fn default() -> Self {
+        Self { bytes: [0; 64] }
+    }
+}
+
+#[repr(C)]
+#[derive(Default, Copy, Clone)]
+struct DISPLAYCONFIG_DEVICE_INFO_HEADER {
+    info_type: u32,
+    size: u32,
+    adapter_id: LUID,
+    id: u32,
+}
+
+#[repr(C)]
+#[derive(Default, Copy, Clone)]
+struct DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+    header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    view_gdi_device_name: [u16; 32],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct DISPLAYCONFIG_TARGET_DEVICE_NAME {
+    header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    flags: u32,
+    output_technology: u32,
+    edid_manufacture_id: u16,
+    edid_product_code_id: u16,
+    connector_instance: u32,
+    monitor_friendly_device_name: [u16; 64],
+    monitor_device_path: [u16; 128],
+}
+
+impl Default for DISPLAYCONFIG_TARGET_DEVICE_NAME {
+    fn default() -> Self {
+        Self {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER::default(),
+            flags: 0,
+            output_technology: 0,
+            edid_manufacture_id: 0,
+            edid_product_code_id: 0,
+            connector_instance: 0,
+            monitor_friendly_device_name: [0; 64],
+            monitor_device_path: [0; 128],
+        }
+    }
+}
+
+const QDC_ONLY_ACTIVE_PATHS: u32 = 0x0000_0002;
+const DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME: u32 = 1;
+const DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME: u32 = 2;
+
 #[repr(C, packed)]
 #[derive(Default, Copy, Clone)]
 pub struct DWM_THUMBNAIL_PROPERTIES {
@@ -231,6 +351,7 @@ pub const DWM_TNP_VISIBLE: u32 = 0x00000008;
 pub const DWM_TNP_SOURCECLIENTAREAONLY: u32 = 0x00000010;
 
 pub const CF_UNICODETEXT: u32 = 13;
+pub const CF_HDROP: u32 = 15;
 pub const GMEM_MOVEABLE: u32 = 0x0002;
 pub const SM_CXSCREEN: i32 = 0;
 pub const SM_CYSCREEN: i32 = 1;
@@ -334,6 +455,20 @@ extern "system" {
     ) -> HWND;
     fn SetWindowDisplayAffinity(hWnd: HWND, dwAffinity: u32) -> BOOL;
     fn GetWindow(hWnd: HWND, uCmd: u32) -> HWND;
+    fn GetDisplayConfigBufferSizes(
+        flags: u32,
+        num_path_array_elements: *mut u32,
+        num_mode_info_array_elements: *mut u32,
+    ) -> i32;
+    fn QueryDisplayConfig(
+        flags: u32,
+        num_path_array_elements: *mut u32,
+        path_array: *mut DISPLAYCONFIG_PATH_INFO,
+        num_mode_info_array_elements: *mut u32,
+        mode_info_array: *mut DISPLAYCONFIG_MODE_INFO,
+        current_topology_id: *mut u32,
+    ) -> i32;
+    fn DisplayConfigGetDeviceInfo(request_packet: *mut DISPLAYCONFIG_DEVICE_INFO_HEADER) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -388,6 +523,7 @@ extern "system" {
     fn GlobalAlloc(uFlags: u32, dwBytes: usize) -> HANDLE;
     fn GlobalLock(hMem: HANDLE) -> *mut std::ffi::c_void;
     fn GlobalUnlock(hMem: HANDLE) -> BOOL;
+    fn GlobalFree(hMem: HANDLE) -> HANDLE;
 }
 
 #[link(name = "shell32")]
@@ -402,6 +538,34 @@ extern "system" {
     ) -> isize;
     fn SHQueryRecycleBinW(pszRootPath: *const u16, pSHQueryRBInfo: *mut SHQUERYRBINFO) -> i32;
     fn SHEmptyRecycleBinW(hwnd: HWND, pszRootPath: *const u16, dwFlags: u32) -> i32;
+    fn SHParseDisplayName(
+        pszName: *const u16,
+        pbc: *mut std::ffi::c_void,
+        ppidl: *mut *mut std::ffi::c_void,
+        sfgaoIn: u32,
+        psfgaoOut: *mut u32,
+    ) -> i32;
+    fn SHBindToParent(
+        pidl: *const std::ffi::c_void,
+        riid: *const GUID,
+        ppv: *mut *mut std::ffi::c_void,
+        ppidlLast: *mut *const std::ffi::c_void,
+    ) -> i32;
+    fn SHCreateDataObject(
+        pidlFolder: *const std::ffi::c_void,
+        cidl: u32,
+        apidl: *const *const std::ffi::c_void,
+        pdtInner: *mut std::ffi::c_void,
+        riid: *const GUID,
+        ppv: *mut *mut std::ffi::c_void,
+    ) -> i32;
+    fn SHDoDragDrop(
+        hwnd: HWND,
+        pdt: *mut std::ffi::c_void,
+        pdsrc: *mut std::ffi::c_void,
+        dwEffect: u32,
+        pdwEffect: *mut u32,
+    ) -> i32;
     fn SHGetFileInfoW(
         pszPath: *const u16,
         dwFileAttributes: u32,
@@ -424,6 +588,8 @@ extern "system" {
 extern "system" {
     fn CoInitializeEx(pvReserved: *mut std::ffi::c_void, dwCoInit: u32) -> i32;
     fn CoUninitialize();
+    fn OleInitialize(pvReserved: *mut std::ffi::c_void) -> i32;
+    fn OleUninitialize();
     fn CoCreateInstance(
         rclsid: *const GUID,
         pUnkOuter: *mut std::ffi::c_void,
@@ -2809,6 +2975,150 @@ pub fn set_clipboard_text(text: &str) -> bool {
     true
 }
 
+#[repr(C)]
+struct DROPFILES {
+    p_files: u32,
+    pt: POINT,
+    f_nc: BOOL,
+    f_wide: BOOL,
+}
+
+/// Put real file paths on the Windows clipboard as CF_HDROP. This is the same
+/// payload Explorer publishes, so Ctrl+V in another app pastes files rather
+/// than a string of paths. Missing paths are skipped; the count is the number
+/// of files actually placed on the clipboard.
+pub fn copy_files_to_clipboard(paths: &[String]) -> usize {
+    let mut wide_paths: Vec<u16> = Vec::new();
+    let mut copied = 0usize;
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for path in paths {
+        let trimmed = path.trim();
+        if trimmed.is_empty() || !std::path::Path::new(trimmed).exists() {
+            continue;
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        wide_paths.extend(OsStr::new(trimmed).encode_wide());
+        wide_paths.push(0);
+        copied += 1;
+    }
+    if copied == 0 {
+        return 0;
+    }
+    wide_paths.push(0);
+
+    let header_len = std::mem::size_of::<DROPFILES>();
+    let bytes = header_len + wide_paths.len() * std::mem::size_of::<u16>();
+    unsafe {
+        if OpenClipboard(0) == 0 {
+            return 0;
+        }
+        EmptyClipboard();
+        let h_mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if h_mem == 0 {
+            CloseClipboard();
+            return 0;
+        }
+        let ptr = GlobalLock(h_mem) as *mut u8;
+        if ptr.is_null() {
+            GlobalFree(h_mem);
+            CloseClipboard();
+            return 0;
+        }
+        let header = DROPFILES {
+            p_files: header_len as u32,
+            pt: POINT::default(),
+            f_nc: 0,
+            f_wide: 1,
+        };
+        std::ptr::copy_nonoverlapping(&header as *const DROPFILES as *const u8, ptr, header_len);
+        std::ptr::copy_nonoverlapping(
+            wide_paths.as_ptr() as *const u8,
+            ptr.add(header_len),
+            wide_paths.len() * std::mem::size_of::<u16>(),
+        );
+        GlobalUnlock(h_mem);
+        if SetClipboardData(CF_HDROP, h_mem) == 0 {
+            GlobalFree(h_mem);
+            copied = 0;
+        }
+        CloseClipboard();
+    }
+    copied
+}
+
+unsafe fn release_com(object: *mut std::ffi::c_void) {
+    if object.is_null() {
+        return;
+    }
+    let vtbl = *(object as *const *const usize);
+    let release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 =
+        std::mem::transmute(*vtbl.add(2));
+    release(object);
+}
+
+/// Start a real shell drag for one path. The frontend calls `file_drag` with a
+/// single path from a pointer drag; the clipboard payload is also populated so
+/// dropping onto a target that does not accept OLE still leaves the files
+/// available for Ctrl+V. Returns whether the drag started or the clipboard was
+/// populated.
+pub fn drag_files(paths: &[String]) -> bool {
+    let copied = copy_files_to_clipboard(paths);
+    let Some(path) = paths
+        .iter()
+        .find(|path| !path.trim().is_empty() && std::path::Path::new(path).exists())
+    else {
+        return copied > 0;
+    };
+
+    let _com = ensure_com();
+    let ole = unsafe { OleInitialize(std::ptr::null_mut()) };
+    let mut pidl: *mut std::ffi::c_void = std::ptr::null_mut();
+    let mut parent: *mut std::ffi::c_void = std::ptr::null_mut();
+    let mut child: *const std::ffi::c_void = std::ptr::null();
+    let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
+    let mut effect: u32 = 5; // DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK
+    let mut started = false;
+    unsafe {
+        let wide = to_wide(path);
+        if SHParseDisplayName(
+            wide.as_ptr(),
+            std::ptr::null_mut(),
+            &mut pidl,
+            0,
+            std::ptr::null_mut(),
+        ) >= 0
+            && !pidl.is_null()
+            && SHBindToParent(pidl, &IID_ISHELL_FOLDER, &mut parent, &mut child) >= 0
+            && !parent.is_null()
+            && !child.is_null()
+            && SHCreateDataObject(
+                parent,
+                1,
+                &child,
+                std::ptr::null_mut(),
+                &IID_IDATA_OBJECT,
+                &mut data,
+            ) >= 0
+            && !data.is_null()
+        {
+            let hr = SHDoDragDrop(0, data, std::ptr::null_mut(), effect, &mut effect);
+            started = hr >= 0;
+        }
+        release_com(data);
+        release_com(parent);
+        if !pidl.is_null() {
+            CoTaskMemFree(pidl);
+        }
+        if ole >= 0 {
+            OleUninitialize();
+        }
+    }
+    started || copied > 0
+}
+
 pub fn play_sound_file(path: &str) -> bool {
     let trimmed = path.trim();
     if trimmed.is_empty() || !std::path::Path::new(trimmed).exists() {
@@ -3660,7 +3970,82 @@ pub fn idle_seconds() -> u64 {
 }
 
 /// Executable name (without extension) of the foreground application.
+fn wide_string(buf: &[u16]) -> String {
+    let len = buf
+        .iter()
+        .position(|value| *value == 0)
+        .unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..len]).trim().to_string()
+}
+
+/// Active display paths, exactly as the official backend obtains them:
+/// `QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS)` followed by the source and
+/// target device-name requests. Disconnected monitors that still appear in
+/// `EnumDisplayDevices` are not part of an active path and are excluded.
+pub fn display_interface_ids() -> Vec<(String, String)> {
+    unsafe {
+        let mut path_count = 0u32;
+        let mut mode_count = 0u32;
+        let buffer_result =
+            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count);
+        if buffer_result != 0 || path_count == 0 {
+            return Vec::new();
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count.max(1) as usize];
+        // Windows rejects QDC_ONLY_ACTIVE_PATHS with a non-null topology
+        // pointer (ERROR_INVALID_PARAMETER). The topology ID is only an
+        // output for QDC_DATABASE_CURRENT, so pass null here.
+        let query_result = QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut path_count,
+            paths.as_mut_ptr(),
+            &mut mode_count,
+            modes.as_mut_ptr(),
+            std::ptr::null_mut(),
+        );
+        if query_result != 0 {
+            eprintln!(
+                "[dock] QueryDisplayConfig rc={query_result} paths={path_count} modes={mode_count}"
+            );
+            return Vec::new();
+        }
+        paths.truncate(path_count as usize);
+        let mut pairs = Vec::new();
+        for path in &paths {
+            let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+            source.header.info_type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+            source.header.size = std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
+            source.header.adapter_id = path.source_info.adapter_id;
+            source.header.id = path.source_info.id;
+            if DisplayConfigGetDeviceInfo(&mut source.header) != 0 {
+                continue;
+            }
+            let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
+            target.header.info_type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+            target.header.size = std::mem::size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32;
+            target.header.adapter_id = path.target_info.adapter_id;
+            target.header.id = path.target_info.id;
+            if DisplayConfigGetDeviceInfo(&mut target.header) != 0 {
+                continue;
+            }
+            let adapter_name = wide_string(&source.view_gdi_device_name);
+            let interface_id = wide_string(&target.monitor_device_path);
+            if !adapter_name.is_empty() && !interface_id.is_empty() {
+                pairs.push((adapter_name, interface_id));
+            }
+        }
+        pairs
+    }
+}
+
 pub fn foreground_app() -> Option<String> {
+    foreground_app_details().map(|(stem, _, _)| stem)
+}
+
+/// Foreground executable plus its real path and the window title. The title is
+/// only used by Screen Time to derive a site name for browsers.
+pub fn foreground_app_details() -> Option<(String, String, String)> {
     unsafe {
         let hwnd = GetForegroundWindow();
         if hwnd == 0 {
@@ -3671,7 +4056,15 @@ pub fn foreground_app() -> Option<String> {
         if pid == 0 {
             return None;
         }
-        crate::system::process_image_stem(pid)
+        let (stem, path) = crate::system::process_image_info(pid)?;
+        let mut buf = [0u16; 512];
+        let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        let title = if len > 0 {
+            String::from_utf16_lossy(&buf[..len as usize])
+        } else {
+            String::new()
+        };
+        Some((stem, path, title))
     }
 }
 

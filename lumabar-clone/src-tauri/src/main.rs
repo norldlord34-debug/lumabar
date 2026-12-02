@@ -2,5 +2,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-  lumabar_lib::run();
+    lumabar_lib::run();
 }

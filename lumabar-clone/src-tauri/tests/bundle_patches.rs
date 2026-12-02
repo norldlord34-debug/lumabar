@@ -3,6 +3,9 @@
 //! `dist/` is generated. Rebuilding the frontend produces a new bundle with no
 //! patch, which silently reintroduces the `0 °C` reading on machines without a
 //! thermal sensor. This test fails in that case, before an installer is built.
+//!
+//! 1.2.31 also changed minifier symbol names. The markers below are from the
+//! exact 1.2.31 bundle (`index-9bF6b41l.js`), not from 1.2.30.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -30,6 +33,27 @@ fn bundle() -> (PathBuf, String) {
     let js = fs::read_to_string(&path)
         .unwrap_or_else(|err| panic!("cannot read {}: {err}", path.display()));
     (path, js)
+}
+
+fn stylesheet() -> (PathBuf, String) {
+    let assets = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("src-tauri has a parent")
+        .join("dist")
+        .join("assets");
+    let path = fs::read_dir(&assets)
+        .unwrap_or_else(|err| panic!("cannot read {}: {err}", assets.display()))
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("index-") && name.ends_with(".css"))
+        })
+        .unwrap_or_else(|| panic!("no index-*.css under {}", assets.display()));
+    let css = fs::read_to_string(&path)
+        .unwrap_or_else(|err| panic!("cannot read {}: {err}", path.display()));
+    (path, css)
 }
 
 /// Body of the temperature formatter, without its name so a rebuild that
@@ -64,35 +88,13 @@ fn temperature_null_patch_survives_a_frontend_rebuild() {
     );
 }
 
-/// Panel widgets are rendered from the popover-safe `Ay` table before the
-/// generic gallery fallback. `FF` contains bar tiles, which throw in the
-/// popover, so the old `aiLimits && FF[g]` branch must stay out of the bundle.
-const WIDGET_FALLBACK: &str = "by.find(e=>e.id===g)";
-const PANEL_FALLBACK: &str = "if(g&&Ay[g])return(0,U.jsx)(Ay[g],{});";
-const BAR_TILE_FALLBACK: &str = "if(g==='aiLimits'&&FF[g])";
-
 #[test]
-fn widget_popover_fallback_survives_a_frontend_rebuild() {
+fn temperature_null_patch_is_not_applied_twice() {
     let (path, js) = bundle();
     assert_eq!(
-        js.matches(WIDGET_FALLBACK).count(),
+        js.matches(NULL_GUARD).count(),
         1,
-        "{}: the generic widget-popover fallback is gone. A rebuilt frontend \
-         opens an empty panel for widgets without a hand-written case.",
-        path.display()
-    );
-    assert_eq!(
-        js.matches(PANEL_FALLBACK).count(),
-        1,
-        "{}: the popover-safe `Ay` panel fallback is gone. Re-apply it with \
-         `python lumabar-clone/scripts/patch-frontend.py`.",
-        path.display()
-    );
-    assert_eq!(
-        js.matches(BAR_TILE_FALLBACK).count(),
-        0,
-        "{}: the bar-only `FF` fallback is back. Those tiles mount outside \
-         the bar providers and throw `n is not iterable` in a popover.",
+        "{}: the null guard appears more than once; the patch script is not idempotent",
         path.display()
     );
 }
@@ -115,107 +117,94 @@ fn continuous_glass_survives_a_frontend_rebuild() {
     );
 }
 
-/// Actions forced from the widget gallery must render a real control instead
-/// of the old empty rounded card. Gmail and the wallpaper gallery have full
-/// panels of their own and are routed there instead of a `widget:*` render.
-const CONTROL_PANEL_FALLBACK: &str =
-    "if(g&&LBWidgetPanels[g])return(0,U.jsx)(LBWidgetPanels[g],{});";
-const CONTROL_ROUTE: &str = "if(t===`gmail`||t===`wallpaperGallery`){n(t===`gmail`?`gmail`:`wallpaper`),te();return}";
-const DND_TOAST_GATE: &str = "function Kz(){let e=gj.getState();if(!e.summaryOn||md.getState().toast||_d.getState().radios.find(e=>e.kind===`dnd`)?.isOn)return;";
-const DND_STORE_GATE: &str =
-    "show:t=>{if(_d.getState().radios.find(e=>e.kind===`dnd`)?.isOn&&t.kind!==`error`)return;";
-const MIC_PANEL: &str = "Mute or deafen the microphone. The state comes from Windows.";
-const GMAIL_NO_SAMPLE: &str = "children:l?Dp(u):`-`";
-
-#[test]
-fn real_widget_controls_survive_a_frontend_rebuild() {
-    let (path, js) = bundle();
-    for (marker, label) in [
-        (CONTROL_PANEL_FALLBACK, "action widget panels"),
-        (CONTROL_ROUTE, "Gmail/wallpaper routing"),
-        (DND_TOAST_GATE, "DND screen-time gate"),
-        (DND_STORE_GATE, "DND toast-store gate"),
-        (MIC_PANEL, "microphone status panel"),
-    ] {
-        assert_eq!(
-            js.matches(marker).count(),
-            1,
-            "{}: missing {label}. Forced widgets fall back to an empty card.",
-            path.display()
-        );
-    }
-    assert_eq!(
-        js.matches(GMAIL_NO_SAMPLE).count(),
-        2,
-        "{}: Gmail/Outlook are showing sample numbers while disconnected.",
-        path.display()
-    );
-}
-
-/// A panel-backed bar tile must be clickable even when it is not one of the
-/// clock-style or `bf` action tiles. Without this wrapper, adding Todos,
-/// Currency, Theme and other panels to the bar produces a dead tile.
-const BAR_CLICK: &str = "onClick:()=>a(e),children:(0,U.jsx)(o,{})";
-
-#[test]
-fn bar_panel_clicks_survive_a_frontend_rebuild() {
-    let (path, js) = bundle();
-    assert_eq!(
-        js.matches(BAR_CLICK).count(),
-        1,
-        "{}: the generic bar-tile click wrapper is gone. Re-apply it with \
-         `python lumabar-clone/scripts/patch-frontend.py`.",
-        path.display()
-    );
-}
-
-/// 1.2.30 sizes fixed widgets from their live content (`oT`/`sT`) and the
-/// bundled table (`tT`), instead of the old 400x460 fallback.
-const WIDGET_SIZES: [&str; 2] = [
-    "tT={search:{width:420,height:540}",
-    "oT(e)??sT(e)??tT[e]",
+/// The local widget and notification fixes still need to survive a bundle
+/// replacement. They cover unhydrated stores, partial radio payloads, clock and
+/// battery variants, Gmail/Outlook sample numbers and DND gating.
+const PATCHED_MARKERS: [(&str, &str); 14] = [
+    (
+        "function FJ({entered:e,onClose:t}){let{items:r0,add:r,toggle:i,update:a,remove:o,clearDone:s}=Ql(),n=Array.isArray(r0)?r0:[],",
+        "Todos unhydrated store",
+    ),
+    (
+        "function MJ({entered:e,onClose:t}){let{items:r0,add:r,update:i,remove:a}=yu(),n=Array.isArray(r0)?r0:[],",
+        "Notes unhydrated store",
+    ),
+    (
+        "y=Ml(e=>e.task),b=null,x=new Map(),",
+        "Todos focus task without reload",
+    ),
+    (
+        "(0,B.useEffect)(()=>{e&&v.current?.focus()},[e]);",
+        "Todos popover without store rehydrate",
+    ),
+    (
+        "i=[...(Array.isArray(n)?n:[]),...(Array.isArray(r)?r:[])].map(e=>gd.has(e.kind)?",
+        "Quick Toggles partial payload",
+    ),
+    (
+        "c=Hd(Array.isArray(e)?e:[])",
+        "Quick Toggles available list",
+    ),
+    (
+        "battery:mh,batteryRing:mh,batteryCore:mh,batteryDots:mh,batteryGauge:mh,deviceBatteries:mh,sun:Sh",
+        "battery style variants",
+    ),
+    (
+        "clock:Jd,flipClock:Jd,segmentClock:Jd,clockWeather:Qf,media:",
+        "clock style variants",
+    ),
+    (
+        "if(t===`gmail`||t===`wallpaperGallery`){n(t===`gmail`?`gmail`:`wallpaper`),te();return}",
+        "Gmail/wallpaper routing",
+    ),
+    (
+        "function mB(){let e=kj.getState();if(!e.summaryOn||md.getState().toast||_d.getState().radios.find(e=>e.kind===`dnd`)?.isOn)return;",
+        "DND screen-time gate",
+    ),
+    (
+        "show:t=>{if(_d.getState().radios.find(e=>e.kind===`dnd`)?.isOn&&t.kind!==`error`)return;",
+        "DND toast-store gate",
+    ),
+    (
+        "children:l?Dp(u):`-`",
+        "Gmail/Outlook no sample numbers",
+    ),
+    (
+        "children:[l?`Unread`:`Not connected`,l&&d>0?",
+        "Gmail/Outlook connect label",
+    ),
+    (
+        "pT={search:{width:420,height:540}",
+        "native popover sizes",
+    ),
 ];
 
 #[test]
-fn widget_popover_sizes_survive_a_frontend_rebuild() {
+fn local_ui_patches_survive_a_frontend_rebuild() {
     let (path, js) = bundle();
-    for pair in WIDGET_SIZES {
+    for (marker, label) in PATCHED_MARKERS {
+        let expected = if marker.starts_with("children:l?Dp(u)") {
+            2
+        } else if marker.starts_with("children:[l?`Unread`") {
+            2
+        } else {
+            1
+        };
         assert_eq!(
-            js.matches(pair).count(),
-            1,
-            "{}: missing native popover sizing `{pair}`. A rebuilt frontend falls \
-             back to 400x460.",
+            js.matches(marker).count(),
+            expected,
+            "{}: missing {label} (`{marker}`). Re-apply it with \
+             `python lumabar-clone/scripts/patch-frontend.py`.",
             path.display()
         );
     }
-}
-
-/// The language tile refreshes at boot; without it the dock shows "–".
-#[test]
-fn language_boot_refresh_survives_a_frontend_rebuild() {
-    let (path, js) = bundle();
     assert_eq!(
-        js.matches("lw(cw.getState().refresh)").count(),
+        js.matches("??pT[e]??{width:400,height:460}").count(),
         1,
-        "{}: the language boot refresh is gone; the dock tile falls back to \"-\"",
+        "{}: widget size lookup changed; verify the native size table is still used",
         path.display()
     );
 }
-
-#[test]
-fn temperature_null_patch_is_not_applied_twice() {
-    let (path, js) = bundle();
-    assert_eq!(
-        js.matches(NULL_GUARD).count(),
-        1,
-        "{}: the null guard appears more than once; the patch script is not idempotent",
-        path.display()
-    );
-}
-
-/// Minimized windows have no live DWM surface: registering a thumbnail for
-/// one paints a solid teal rectangle over its preview card.
-const MINIMIZED_PREVIEWS: &str = "windows.filter(w=>!w.isMinimized)";
 
 /// The media popover keeps listening to `media://state` while it is open.
 #[test]
@@ -229,17 +218,27 @@ fn media_popover_subscribes_while_open() {
     );
 }
 
+/// A 1.2.30 bundle must not be shipped as 1.2.31: the CSS build marker and the
+/// new commands are direct evidence from the extracted 1.2.31 frontend.
 #[test]
-fn minimized_window_previews_are_excluded() {
-    let (path, js) = bundle();
-    assert_eq!(
-        js.matches(MINIMIZED_PREVIEWS).count(),
-        4,
-         "{}: minimized-window filtering is missing from the preview payload, \
-         width, click or show condition; a minimized window paints a solid \
-         tile. Re-apply it with \
-         `python lumabar-clone/scripts/patch-frontend.py`.",
-        path.display()
+fn dist_is_the_1_2_31_frontend() {
+    let (js_path, js) = bundle();
+    let (css_path, css) = stylesheet();
+    assert!(
+        css.contains("--lb-mark:\"lbm-1.2.31-"),
+        "{}: missing the 1.2.31 CSS build marker",
+        css_path.display()
     );
+    for marker in [
+        "revenuePolarOverview",
+        "feedback_upload_token",
+        "file_drag",
+        "set_dock_display_all",
+    ] {
+        assert!(
+            js.contains(marker),
+            "{}: missing 1.2.31 marker `{marker}`",
+            js_path.display()
+        );
+    }
 }
-

@@ -448,8 +448,7 @@ fn is_excluded_path(path: &str, exclusions: &[String]) -> bool {
     exclusions.iter().any(|excluded| {
         let excluded = excluded.to_lowercase().replace('/', "\\");
         let excluded = excluded.trim_end_matches('\\');
-        !excluded.is_empty()
-            && (lower == excluded || lower.starts_with(&format!("{}\\", excluded)))
+        !excluded.is_empty() && (lower == excluded || lower.starts_with(&format!("{}\\", excluded)))
     })
 }
 

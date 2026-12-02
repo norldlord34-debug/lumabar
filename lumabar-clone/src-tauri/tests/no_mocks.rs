@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 
 /// (literal, why it is forbidden)
 const FORBIDDEN: &[(&str, &str)] = &[
-    ("S25 de Jhon", "invented Bluetooth device (and a personal name)"),
+    (
+        "S25 de Jhon",
+        "invented Bluetooth device (and a personal name)",
+    ),
     ("MX Master 3S", "invented Bluetooth device"),
     ("WH-1000XM5", "invented Bluetooth device"),
     ("lumabar-wifi-primary", "invented Wi-Fi network"),

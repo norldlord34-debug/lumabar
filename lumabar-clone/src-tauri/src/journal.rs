@@ -147,6 +147,7 @@ pub fn record_history(series: &str, at: i64, value: f64, min_gap_ms: i64) {
         )
     });
     if changed {
+        crate::signals::record_history(series, at, value);
         flush();
     }
 }
@@ -188,6 +189,7 @@ pub fn history_append(payload: &Value) -> Value {
                 value,
                 0,
             ) {
+                crate::signals::record_history(series, at, value);
                 appended += 1;
             }
         }
@@ -209,10 +211,7 @@ pub fn history_series(payload: &Value) -> Value {
     if series.is_empty() {
         return serde_json::json!([]);
     }
-    let from = payload
-        .get("from")
-        .and_then(value_as_i64)
-        .unwrap_or(0);
+    let from = payload.get("from").and_then(value_as_i64).unwrap_or(0);
     let to = payload
         .get("to")
         .and_then(value_as_i64)
@@ -257,6 +256,13 @@ pub fn focus_log(payload: &Value) -> Value {
         .filter(|value| !value.is_empty())
         .map(str::to_string);
 
+    crate::signals::record_focus(
+        started,
+        secs,
+        completed,
+        task_id.as_deref(),
+        task.as_deref(),
+    );
     with_store(|store| {
         store.focus.push(FocusSession {
             started,
@@ -300,10 +306,7 @@ fn stretch_values(sessions: &[FocusSession], from: i64, to: i64) -> Vec<Value> {
 }
 
 fn range(payload: &Value) -> (i64, i64) {
-    let from = payload
-        .get("from")
-        .and_then(value_as_i64)
-        .unwrap_or(0);
+    let from = payload.get("from").and_then(value_as_i64).unwrap_or(0);
     let to = payload
         .get("to")
         .and_then(value_as_i64)
@@ -391,12 +394,7 @@ mod tests {
             HISTORY_HOURLY
         ));
         assert_eq!(points, vec![(3_600_000, 100.0)]);
-        assert!(push_point(
-            &mut points,
-            7_200_000,
-            102.0,
-            HISTORY_HOURLY
-        ));
+        assert!(push_point(&mut points, 7_200_000, 102.0, HISTORY_HOURLY));
         assert_eq!(points.len(), 2);
     }
 

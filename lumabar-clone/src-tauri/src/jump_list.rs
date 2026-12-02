@@ -97,10 +97,7 @@ fn collect(list: &IApplicationDocumentLists, kind: APPDOCLISTTYPE) -> Vec<JumpIt
 }
 
 fn file_name(path: &str) -> String {
-    path.rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(path)
-        .to_string()
+    path.rsplit(['\\', '/']).next().unwrap_or(path).to_string()
 }
 
 fn category(title: &str, items: Vec<JumpItem>) -> Option<Value> {
@@ -174,13 +171,10 @@ pub fn list(payload: &Value) -> Value {
             })
             .collect();
 
-        let categories: Vec<Value> = [
-            category("Recent", recent),
-            category("Frequent", frequent),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
+        let categories: Vec<Value> = [category("Recent", recent), category("Frequent", frequent)]
+            .into_iter()
+            .flatten()
+            .collect();
         if !categories.is_empty() {
             return json!({ "categories": categories });
         }
@@ -251,9 +245,8 @@ mod tests {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
-        let lists: windows::core::Result<IApplicationDocumentLists> = unsafe {
-            CoCreateInstance(&CLSID_APPLICATION_DOCUMENT_LISTS, None, CLSCTX_ALL)
-        };
+        let lists: windows::core::Result<IApplicationDocumentLists> =
+            unsafe { CoCreateInstance(&CLSID_APPLICATION_DOCUMENT_LISTS, None, CLSCTX_ALL) };
         let lists = match lists {
             Ok(value) => value,
             Err(error) => {

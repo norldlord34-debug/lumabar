@@ -11,7 +11,15 @@ use crate::settings::{load_settings, save_settings};
 use serde_json::json;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const KNOWN_PROVIDERS: &[&str] = &["deepseek", "openai", "anthropic", "gemini", "glm", "grok", "cursor"];
+const KNOWN_PROVIDERS: &[&str] = &[
+    "deepseek",
+    "openai",
+    "anthropic",
+    "gemini",
+    "glm",
+    "grok",
+    "cursor",
+];
 
 fn disconnected() -> serde_json::Value {
     json!({
@@ -368,7 +376,11 @@ mod tests {
                 p
             );
             if res["status"] == "ok" && res["dailyTokens"].is_null() {
-                assert!(res["message"].is_string(), "provider {} must explain the empty widget", p);
+                assert!(
+                    res["message"].is_string(),
+                    "provider {} must explain the empty widget",
+                    p
+                );
             }
             let _ = ai_usage_disconnect(p);
         }
@@ -379,6 +391,9 @@ mod tests {
         let _ = ai_usage_connect("deepseek_unit_disc2", "sk-unit-test");
         let res = ai_usage_disconnect("deepseek_unit_disc2");
         assert_eq!(res["status"], "disconnected");
-        assert_eq!(ai_usage("deepseek_unit_disc2", false)["status"], "disconnected");
+        assert_eq!(
+            ai_usage("deepseek_unit_disc2", false)["status"],
+            "disconnected"
+        );
     }
 }

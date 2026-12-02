@@ -23,7 +23,17 @@ pub struct ChatMessage {
 }
 
 fn clock_in(token: &str) -> Option<(u32, u32)> {
-    let token = token.trim_matches(|c: char| !c.is_ascii_digit() && c != ':' && c != ' ' && c != 'a' && c != 'p' && c != 'A' && c != 'P' && c != 'M' && c != 'm');
+    let token = token.trim_matches(|c: char| {
+        !c.is_ascii_digit()
+            && c != ':'
+            && c != ' '
+            && c != 'a'
+            && c != 'p'
+            && c != 'A'
+            && c != 'P'
+            && c != 'M'
+            && c != 'm'
+    });
     let (clock, suffix) = token
         .split_once(' ')
         .map(|(clock, suffix)| (clock, Some(suffix)))
@@ -57,8 +67,7 @@ pub fn parse_clock(text: &str) -> Option<(u32, u32)> {
         let candidate = if token.contains(':') {
             match tokens.get(index + 1) {
                 Some(suffix)
-                    if suffix.eq_ignore_ascii_case("AM")
-                        || suffix.eq_ignore_ascii_case("PM") =>
+                    if suffix.eq_ignore_ascii_case("AM") || suffix.eq_ignore_ascii_case("PM") =>
                 {
                     format!("{} {}", token, suffix)
                 }
@@ -176,11 +185,7 @@ fn now_ms() -> i64 {
 /// Resolves a visible clock to a timestamp. WhatsApp shows `HH:MM` for today
 /// and the same format for yesterday when the label says so. A clock that is
 /// ahead of now by more than a minute belongs to the previous day.
-fn resolve_clock(
-    text: &str,
-    now: i64,
-    days_back: u16,
-) -> Option<i64> {
+fn resolve_clock(text: &str, now: i64, days_back: u16) -> Option<i64> {
     let (hour, minute) = parse_clock(text)?;
     let mut days_back = days_back;
     let mut timestamp = epoch_for_local_clock(hour, minute, days_back)?;
@@ -273,11 +278,7 @@ pub fn parse_chat_entry(name: &str, now: i64) -> Option<ChatMessage> {
     let lower = name.to_lowercase();
     let days_back = if lower.contains("yesterday") { 1 } else { 0 };
     let at_ms = resolve_clock(&time_text, now, days_back)?;
-    Some(ChatMessage {
-        at_ms,
-        title,
-        text,
-    })
+    Some(ChatMessage { at_ms, title, text })
 }
 
 pub fn parse_unread_from_title(title: &str) -> u32 {
@@ -362,7 +363,8 @@ pub fn state() -> Value {
         return empty_state();
     };
 
-    let icon = win32::get_window_icon_data_url(window.hwnd as isize, window.process_path.as_deref());
+    let icon =
+        win32::get_window_icon_data_url(window.hwnd as isize, window.process_path.as_deref());
     let title_unread = parse_unread_from_title(&window.title);
     let mut messages: Vec<ChatMessage> = Vec::new();
     let mut unread = title_unread;

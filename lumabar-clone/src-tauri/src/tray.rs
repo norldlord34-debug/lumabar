@@ -79,11 +79,19 @@ pub fn init_tray(app: &App) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id().as_ref() {
             "widgets" => {
                 reveal_dock(app);
-                let _ = app.emit_to("main", "popover-action", serde_json::json!({ "action": "widgets" }));
+                let _ = app.emit_to(
+                    "main",
+                    "popover-action",
+                    serde_json::json!({ "action": "widgets" }),
+                );
             }
             "settings" => {
                 reveal_dock(app);
-                let _ = app.emit_to("main", "popover-action", serde_json::json!({ "action": "settings" }));
+                let _ = app.emit_to(
+                    "main",
+                    "popover-action",
+                    serde_json::json!({ "action": "settings" }),
+                );
             }
             "show" => {
                 reveal_dock(app);

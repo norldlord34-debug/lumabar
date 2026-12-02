@@ -175,16 +175,7 @@ pub fn set_autostart(enabled: bool) -> bool {
     let result = if enabled {
         let data = to_wide(&command);
         let bytes = (data.len() * std::mem::size_of::<u16>()) as u32;
-        unsafe {
-            RegSetValueExW(
-                key,
-                value.as_ptr(),
-                0,
-                REG_SZ,
-                data.as_ptr().cast(),
-                bytes,
-            ) == 0
-        }
+        unsafe { RegSetValueExW(key, value.as_ptr(), 0, REG_SZ, data.as_ptr().cast(), bytes) == 0 }
     } else {
         // Deleting a value that is not there is success for this operation.
         let rc = unsafe { RegDeleteValueW(key, value.as_ptr()) };
@@ -226,7 +217,7 @@ pub fn uses_12h_clock() -> bool {
 
 /// Executable name (without extension) for a PID, used to label audio
 /// sessions. `None` when the process exited or cannot be queried.
-pub fn process_image_stem(pid: u32) -> Option<String> {
+pub fn process_image_info(pid: u32) -> Option<(String, String)> {
     if pid == 0 {
         return None;
     }
@@ -242,11 +233,17 @@ pub fn process_image_stem(pid: u32) -> Option<String> {
         if ok == 0 {
             return None;
         }
-        let path = std::path::Path::new(&from_wide(&buf[..len as usize])).to_path_buf();
-        path.file_stem()
+        let path = from_wide(&buf[..len as usize]);
+        let stem = std::path::Path::new(&path)
+            .file_stem()
             .map(|stem| stem.to_string_lossy().into_owned())
-            .filter(|stem| !stem.is_empty())
+            .filter(|stem| !stem.is_empty())?;
+        Some((stem, path))
     }
+}
+
+pub fn process_image_stem(pid: u32) -> Option<String> {
+    process_image_info(pid).map(|(stem, _)| stem)
 }
 
 /// Plays a registered system sound by alias (e.g. `SystemNotification`).
@@ -340,7 +337,10 @@ mod tests {
     fn autostart_round_trips_through_the_registry() {
         let original = autostart_enabled();
         assert!(set_autostart(true), "could not register startup entry");
-        assert!(autostart_enabled(), "startup entry not readable after write");
+        assert!(
+            autostart_enabled(),
+            "startup entry not readable after write"
+        );
 
         assert!(set_autostart(false), "could not remove startup entry");
         assert!(!autostart_enabled(), "startup entry still present");

@@ -69,7 +69,11 @@ pub fn unsplash_search(access_key: &str, category: &str, page: usize) -> serde_j
     }
 }
 
-fn query_unsplash_api(access_key: &str, category: &str, page: usize) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+fn query_unsplash_api(
+    access_key: &str,
+    category: &str,
+    page: usize,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(6))
         .build()?;
@@ -93,7 +97,9 @@ fn query_unsplash_api(access_key: &str, category: &str, page: usize) -> Result<s
         .send()?;
 
     let data: serde_json::Value = resp.json()?;
-    let results = data["results"].as_array().ok_or("No results in Unsplash response")?;
+    let results = data["results"]
+        .as_array()
+        .ok_or("No results in Unsplash response")?;
     let total = data["total"].as_u64().unwrap_or(results.len() as u64);
     let total_pages = data["total_pages"].as_u64().unwrap_or(1);
 
@@ -129,7 +135,11 @@ pub fn unsplash_prefetch_wallpaper(photo_id: &str, full_url: &str) -> serde_json
     serde_json::Value::Null
 }
 
-pub fn unsplash_set_wallpaper(access_key: &str, photo_id: &str, full_url: &str) -> serde_json::Value {
+pub fn unsplash_set_wallpaper(
+    access_key: &str,
+    photo_id: &str,
+    full_url: &str,
+) -> serde_json::Value {
     let _ = access_key;
     let dest = wallpapers_dir().join(format!("{}.jpg", photo_id));
     if !dest.exists() {
@@ -169,7 +179,11 @@ fn download_file(url: &str, dest: &PathBuf) -> Result<(), Box<dyn std::error::Er
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(12))
         .build()?;
-    let bytes = client.get(url).header("User-Agent", "lumabar/1.2.29").send()?.bytes()?;
+    let bytes = client
+        .get(url)
+        .header("User-Agent", "lumabar/1.2.29")
+        .send()?
+        .bytes()?;
     fs::write(dest, bytes)?;
     Ok(())
 }

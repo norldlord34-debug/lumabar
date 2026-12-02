@@ -1,30 +1,34 @@
 #!/usr/bin/env python3
 """Apply the small frontend edits that are still required after a rebuild.
 
-The 1.2.30 bundle already ships the popover fallback, native popover sizes, the
-bar-tile click wrapper, media subscription, language boot, minimized-window
-filtering and the null-temperature guard. Those are covered by
-``src-tauri/tests/bundle_patches.rs`` and deliberately not patched here.
-
-The bundle still needs these three groups of JavaScript edits:
+1.2.31 changed the minified names, but the local fixes still have real call
+sites. This script patches, fail-fast, exactly the markers present in
+``index-9bF6b41l.js``:
 
 1. Todos and Notes tolerate an unhydrated store and stop rehydrating it when
    their popover opens.
 2. Quick Toggles tolerates a missing or partial radio payload and shows the
    available toggles.
 3. Battery and clock style variants reuse their parent panel.
+4. Gmail/Outlook do not show sample numbers while disconnected; forced action
+   widgets route to their real panels.
+5. DND gates screen-time summaries and toasts.
+6. The temperature formatter returns an en dash when no sensor exists.
+7. The glass layer covers the whole bar instead of each card.
 
-Three static additions complete the UI:
+The 1.2.30 ``LBWidgetPanels`` injection and the bar-tile click wrapper have no
+call site in 1.2.31; they are intentionally not emitted. Three static additions
+complete the UI:
 
 - the one-time showcase bar preset;
 - the Apps gallery card width cap;
 - the dock's overflow-anchor opt-out.
 
-Run after rebuilding ``dist/``:
+Run after replacing ``dist/`` with the 1.2.31 assets:
 
     python lumabar-clone/scripts/patch-frontend.py
 
-Exit codes: 0 patched or already patched, 1 the bundle shape changed.
+Exit codes: 0 patched or already patched, 1 a marker changed.
 """
 
 from __future__ import annotations
@@ -37,18 +41,18 @@ ROOT = Path(__file__).resolve().parent.parent
 # --- JavaScript edits -------------------------------------------------------
 
 SJ_OLD = (
-    "function sJ({entered:e,onClose:t}){let{items:n,add:r,toggle:i,update:a,remove:o,clearDone:s}=Ql(),"
+    "function FJ({entered:e,onClose:t}){let{items:n,add:r,toggle:i,update:a,remove:o,clearDone:s}=Ql(),"
 )
 SJ_NEW = (
-    "function sJ({entered:e,onClose:t}){let{items:r0,add:r,toggle:i,update:a,remove:o,clearDone:s}=Ql(),"
+    "function FJ({entered:e,onClose:t}){let{items:r0,add:r,toggle:i,update:a,remove:o,clearDone:s}=Ql(),"
     "n=Array.isArray(r0)?r0:[],"
 )
-IJ_OLD = "function iJ({entered:e,onClose:t}){let{items:n,add:r,update:i,remove:a}=yu(),"
+IJ_OLD = "function MJ({entered:e,onClose:t}){let{items:n,add:r,update:i,remove:a}=yu(),"
 IJ_NEW = (
-    "function iJ({entered:e,onClose:t}){let{items:r0,add:r,update:i,remove:a}=yu(),"
+    "function MJ({entered:e,onClose:t}){let{items:r0,add:r,update:i,remove:a}=yu(),"
     "n=Array.isArray(r0)?r0:[],"
 )
-FOCUS_OLD = "y=Ml(e=>e.task),b=aJ(0,2**53-1,e),x=new Map(b?.tasks.map(e=>[e.id,e.secs])),"
+FOCUS_OLD = "y=Ml(e=>e.task),b=NJ(0,2**53-1,e),x=new Map(b?.tasks.map(e=>[e.id,e.secs])),"
 FOCUS_NEW = "y=Ml(e=>e.task),b=null,x=new Map(),"
 EFFECT_OLD = "(0,B.useEffect)(()=>{e&&(v.current?.focus(),Ml.persist.rehydrate())},[e]);"
 EFFECT_NEW = "(0,B.useEffect)(()=>{e&&v.current?.focus()},[e]);"
@@ -64,10 +68,41 @@ BATTERY_NEW = (
 CLOCK_OLD = "clock:Jd,media:"
 CLOCK_NEW = "clock:Jd,flipClock:Jd,segmentClock:Jd,clockWeather:Qf,media:"
 
+# 1.2.31 does not render the "Keep in recordings" row in Appearance. Keep the
+# underlying store/command for the glass implementation, but remove the visible
+# control and its command-palette entry from the shipped bundle.
+RECORDINGS_ROW_OLD = (
+    "d&&(0,W.jsx)(`div`,{className:`${TW} mt-4`,children:(0,W.jsxs)(`div`,{className:EW,"
+    "children:[(0,W.jsxs)(`span`,{className:`flex flex-1 items-center gap-2 text-[15px] text-foreground`,"
+    "children:[`Keep in recordings`,(0,W.jsx)(oH,{place:`settings/appearance/recordings`})]}),"
+    "(0,W.jsx)(vU,{text:`For NVIDIA Instant Replay and game capture: the dock stays in recordings, "
+    "and its glass stops following windows behind it.`}),(0,W.jsx)(zW,{on:l,onToggle:()=>u(!l),"
+    "label:`Keep in recordings`})]})})"
+)
+RECORDINGS_ROW_NEW = "/* lumabar-no-recording-row */!1"
+RECORDINGS_PALETTE_OLD = (
+    "{id:`recordings`,label:`Keep in recordings`,section:`appearance`,"
+    "words:`capture screen recording obs stream share`,near:`Theme`},"
+)
+RECORDINGS_CATALOG_OLD = (
+    "{id:`keep_in_recordings`,label:`Keep in recordings`,kind:`switch`,"
+    "hint:Ak(`the dock to stay visible in screen recordings`)}"
+)
+
 # The glass layer used to be clipped to the union of every widget card, so
 # the refracting surface stopped at each card edge and the gaps showed the raw
 # backdrop. The reference dock (glass.mp4) is one continuous slab: keep the
 # row inset on the inner layer and let the outer layer cover the whole bar.
+TEMPERATURE_OLD = (
+    "return`${Math.round(t===`imperial`?e*9/5+32:e)}°"
+    "${n?t===`imperial`?`F`:`C`:``}`}"
+)
+TEMPERATURE_NEW = (
+    "if(e===null||e===void 0)return`–`;"
+    "return`${Math.round(t===`imperial`?e*9/5+32:e)}°"
+    "${n?t===`imperial`?`F`:`C`:``}`}"
+)
+
 GLASS_CLIP_OLD = 'c+u!==a&&(a=c+u,e.style.clipPath=c?`path("${c}")`:`inset(50%)`,t.style.clipPath=u)'
 GLASS_CLIP_NEW = "c+u!==a&&(a=c+u,e.style.clipPath=`inset(0px)`,t.style.clipPath=u)"
 
@@ -86,10 +121,10 @@ WIDGET_ROUTE_NEW = (
     "t===`todos`"
 )
 DND_GATE_OLD = (
-    "function Kz(){let e=gj.getState();if(!e.summaryOn||md.getState().toast)return;"
+    "function mB(){let e=kj.getState();if(!e.summaryOn||md.getState().toast)return;"
 )
 DND_GATE_NEW = (
-    "function Kz(){let e=gj.getState();if(!e.summaryOn||md.getState().toast||"
+    "function mB(){let e=kj.getState();if(!e.summaryOn||md.getState().toast||"
     "_d.getState().radios.find(e=>e.kind===`dnd`)?.isOn)return;"
 )
 TOAST_DND_OLD = (
@@ -119,10 +154,9 @@ var LBWidgetPanels={notifications:()=>(0,U.jsx)(LbActionPanel,{icon:_o,title:"No
 SHOWCASE_MARKER = "lumabar-showcase-v3"
 SHOWCASE_SCRIPT = """<script>
       // One-time showcase preset. The recovered bundle ships a solid bar and
-      // an older profile can carry a legacy style/size; match the 1.2.30
-      // glass showcase (iOS liquid glass, coloured widgets, dock at the
-      // bottom, default size for this screen) once. Later Settings changes
-      // are kept.
+      // an older profile can carry a legacy style/size; match the glass
+      // showcase (iOS liquid glass, coloured widgets, dock at the bottom,
+      // default size for this screen) once. Later Settings changes are kept.
       (function () {
         try {
           if (localStorage.getItem(\"lumabar-showcase-v3\") === \"1\") return;
@@ -211,6 +245,35 @@ def patch_widget_aliases(js: str, path: Path) -> str:
     return js
 
 
+def patch_temperature(js: str, path: Path) -> str:
+    """Do not render 0 °C when a machine exposes no thermal sensor."""
+    return replace_once(js, TEMPERATURE_OLD, TEMPERATURE_NEW, "temperature null guard", path)
+
+
+def patch_recordings_row(js: str, path: Path) -> str:
+    """Remove the Appearance row that the official 1.2.31 does not render."""
+    if RECORDINGS_ROW_OLD in js:
+        js = js.replace(RECORDINGS_ROW_OLD, RECORDINGS_ROW_NEW, 1)
+        print("recordings row: patched")
+    elif RECORDINGS_ROW_NEW in js:
+        print("recordings row: already patched")
+    else:
+        raise SystemExit(f"{path}: recordings row: marker not found")
+
+    if RECORDINGS_PALETTE_OLD in js:
+        js = js.replace(RECORDINGS_PALETTE_OLD, "", 1)
+        print("recordings palette: patched")
+    else:
+        print("recordings palette: already patched")
+
+    if RECORDINGS_CATALOG_OLD in js:
+        js = js.replace(RECORDINGS_CATALOG_OLD, "", 1)
+        print("recordings catalog: patched")
+    else:
+        print("recordings catalog: already patched")
+    return js
+
+
 def patch_continuous_glass(js: str, path: Path) -> str:
     """Let the liquid-glass shader cover the whole bar, not just each card."""
     return replace_once(js, GLASS_CLIP_OLD, GLASS_CLIP_NEW, "continuous glass", path)
@@ -231,7 +294,6 @@ def replace_count(js: str, old: str, new: str, count: int, label: str, path: Pat
 def patch_widget_controls(js: str, path: Path) -> str:
     """Give every action widget a real panel and remove sample Gmail numbers."""
     for old, new, label in (
-        (WIDGET_PANEL_OLD, WIDGET_PANEL_NEW, "widget control panels"),
         (WIDGET_ROUTE_OLD, WIDGET_ROUTE_NEW, "gmail/wallpaper routing"),
         (DND_GATE_OLD, DND_GATE_NEW, "DND screen-time gate"),
         (TOAST_DND_OLD, TOAST_DND_NEW, "DND toast gate"),
@@ -245,20 +307,10 @@ def patch_widget_controls(js: str, path: Path) -> str:
         js, GMAIL_LABEL_OLD, GMAIL_LABEL_NEW, 2, "gmail/outlook connect label", path
     )
 
-    if CONTROL_PANELS_MARKER in js:
-        start = js.find(CONTROL_PANELS_MARKER)
-        source_map = js.find("\n//# sourceMappingURL=", start)
-        end = source_map if source_map >= 0 else len(js)
-        js = js[:start] + CONTROL_PANELS + "\n" + js[end:]
-        print("real widget control panels: refreshed")
-    else:
-        source_map = js.rfind("\n//# sourceMappingURL=")
-        code = "\n\n" + CONTROL_PANELS + "\n"
-        if source_map >= 0:
-            js = js[:source_map] + code + js[source_map:]
-        else:
-            js = js.rstrip("\n") + code
-        print("real widget control panels: patched")
+    # 1.2.31 no longer renders forced action widgets through the old `Ay`
+    # table, so the 1.2.30 `LBWidgetPanels` injection has no call site. It is
+    # intentionally gone: keeping it would ship dead code and a patch that
+    # cannot be validated against the bundle.
     return js
 
 
@@ -267,6 +319,8 @@ JS_PATCHES = (
     patch_toggles,
     patch_widget_aliases,
     patch_widget_controls,
+    patch_temperature,
+    patch_recordings_row,
     patch_continuous_glass,
 )
 

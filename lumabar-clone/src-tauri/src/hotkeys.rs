@@ -248,7 +248,10 @@ mod tests {
 
     #[test]
     fn parses_default_bindings() {
-        assert_eq!(parse_binding("Alt+T"), Ok((MOD_ALT | MOD_NOREPEAT, 'T' as u32)));
+        assert_eq!(
+            parse_binding("Alt+T"),
+            Ok((MOD_ALT | MOD_NOREPEAT, 'T' as u32))
+        );
         assert_eq!(
             parse_binding("Alt+Space"),
             Ok((MOD_ALT | MOD_NOREPEAT, 0x20))

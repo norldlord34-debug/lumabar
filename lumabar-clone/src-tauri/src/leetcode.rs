@@ -137,7 +137,9 @@ fn query_leetcode_graphql(username: &str) -> Result<serde_json::Value, Box<dyn s
     }
 
     let streak = matched["userCalendar"]["streak"].as_u64().unwrap_or(0);
-    let total_active_days = matched["userCalendar"]["totalActiveDays"].as_u64().unwrap_or(0);
+    let total_active_days = matched["userCalendar"]["totalActiveDays"]
+        .as_u64()
+        .unwrap_or(0);
 
     // Only the calendar the API returns is used; no generated weeks.
     let mut weeks: Vec<Vec<u64>> = Vec::new();
@@ -145,7 +147,8 @@ fn query_leetcode_graphql(username: &str) -> Result<serde_json::Value, Box<dyn s
     let mut week_total = 0u64;
 
     if let Some(cal_str) = matched["userCalendar"]["submissionCalendar"].as_str() {
-        if let Ok(cal_map) = serde_json::from_str::<std::collections::HashMap<String, u64>>(cal_str) {
+        if let Ok(cal_map) = serde_json::from_str::<std::collections::HashMap<String, u64>>(cal_str)
+        {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()

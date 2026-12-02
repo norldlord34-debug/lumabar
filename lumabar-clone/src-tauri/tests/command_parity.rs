@@ -21,7 +21,11 @@ fn bundle_path() -> PathBuf {
             continue;
         }
         let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
-        if best.as_ref().map(|(current, _)| len > *current).unwrap_or(true) {
+        if best
+            .as_ref()
+            .map(|(current, _)| len > *current)
+            .unwrap_or(true)
+        {
             best = Some((len, path));
         }
     }

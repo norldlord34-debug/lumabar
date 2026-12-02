@@ -162,13 +162,9 @@ type FnGetString = unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> HRES
 type FnGetPid = unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT;
 type FnGetI32 = unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT;
 type FnGetStore = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT;
-type FnGetValue = unsafe extern "system" fn(
-    *mut c_void,
-    *const PropertyKey,
-    *mut PropVariant,
-) -> HRESULT;
-type FnGetSessionEnumerator =
-    unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT;
+type FnGetValue =
+    unsafe extern "system" fn(*mut c_void, *const PropertyKey, *mut PropVariant) -> HRESULT;
+type FnGetSessionEnumerator = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT;
 type FnGetSession = unsafe extern "system" fn(*mut c_void, i32, *mut *mut c_void) -> HRESULT;
 type FnSetDefaultEndpoint = unsafe extern "system" fn(*mut c_void, *const u16, u32) -> HRESULT;
 
@@ -699,11 +695,10 @@ pub fn list_sessions() -> Vec<serde_json::Value> {
             // IAudioSessionControl::GetState -> slot 3; 2 = Expired.
             let get_state = vt_entry(control, 3);
             let mut state = 0i32;
-            let expired = !get_state.is_null()
-                && {
-                    let get_state: FnGetI32 = std::mem::transmute(get_state);
-                    get_state(control, &mut state) >= 0 && state == 2
-                };
+            let expired = !get_state.is_null() && {
+                let get_state: FnGetI32 = std::mem::transmute(get_state);
+                get_state(control, &mut state) >= 0 && state == 2
+            };
             if expired {
                 release(control);
                 continue;
@@ -742,8 +737,7 @@ pub fn list_sessions() -> Vec<serde_json::Value> {
                     let mut muted: BOOL = 0;
                     if get_volume(simple, &mut scalar) >= 0 && get_mute(simple, &mut muted) >= 0 {
                         let pid = session_pid(source).unwrap_or(0);
-                        let id = session_identifier(source)
-                            .unwrap_or_else(|| format!("pid:{pid}"));
+                        let id = session_identifier(source).unwrap_or_else(|| format!("pid:{pid}"));
                         if seen.insert(id.clone()) {
                             let name = crate::system::process_image_stem(pid)
                                 .unwrap_or_else(|| "System Sounds".to_string());
@@ -773,11 +767,7 @@ pub fn list_sessions() -> Vec<serde_json::Value> {
 
 /// Changes one application's volume and/or mute state. `None` leaves that
 /// property untouched, which is what the UI sends for the other field.
-pub fn set_session_volume(
-    id: &str,
-    volume_percent: Option<u32>,
-    muted: Option<bool>,
-) -> bool {
+pub fn set_session_volume(id: &str, volume_percent: Option<u32>, muted: Option<bool>) -> bool {
     if id.is_empty() {
         return false;
     }
@@ -809,8 +799,8 @@ pub fn set_session_volume(
                     control2 = std::ptr::null_mut();
                 }
             }
-            let matches = !control2.is_null()
-                && session_identifier(control2).as_deref() == Some(id);
+            let matches =
+                !control2.is_null() && session_identifier(control2).as_deref() == Some(id);
 
             let mut applied = false;
             if matches {
@@ -832,11 +822,8 @@ pub fn set_session_volume(
                         let set_mute = vt_entry(simple, 5);
                         if !set_mute.is_null() {
                             let set_mute: FnSetMute = std::mem::transmute(set_mute);
-                            applied = set_mute(
-                                simple,
-                                if mute { 1 } else { 0 },
-                                std::ptr::null(),
-                            ) >= 0;
+                            applied =
+                                set_mute(simple, if mute { 1 } else { 0 }, std::ptr::null()) >= 0;
                         }
                     }
                     release(simple);
@@ -907,7 +894,9 @@ mod tests {
     fn sessions_report_real_ranges() {
         for session in list_sessions() {
             assert!(session["id"].as_str().is_some_and(|id| !id.is_empty()));
-            assert!(session["name"].as_str().is_some_and(|name| !name.is_empty()));
+            assert!(session["name"]
+                .as_str()
+                .is_some_and(|name| !name.is_empty()));
             assert!(session["volumePercent"].as_u64().unwrap() <= 100);
             assert!(session["muted"].is_boolean());
         }
@@ -932,7 +921,10 @@ mod tests {
             .find(|device| device["isDefault"] == true)
         {
             let id = default["id"].as_str().expect("default device id");
-            assert!(set_default_output(id), "IPolicyConfig rejected the current default");
+            assert!(
+                set_default_output(id),
+                "IPolicyConfig rejected the current default"
+            );
             assert!(list_output_devices()
                 .iter()
                 .any(|device| device["id"] == id && device["isDefault"] == true));

@@ -81,7 +81,11 @@ pub fn get_system_temps() -> SystemTemps {
             let celsius = temp_f32 as f64;
             if celsius > 0.0 && celsius < 130.0 {
                 let upper = label.to_uppercase();
-                if upper.contains("CPU") || upper.contains("CORE") || upper.contains("PACKAGE") || upper.contains("TCTL") {
+                if upper.contains("CPU")
+                    || upper.contains("CORE")
+                    || upper.contains("PACKAGE")
+                    || upper.contains("TCTL")
+                {
                     if cpu_temp.is_none() || celsius > cpu_temp.unwrap() {
                         cpu_temp = Some(celsius);
                     }
@@ -154,7 +158,9 @@ pub fn get_system_stats() -> SystemStats {
     let total_mem = lock.sys.total_memory();
     let used_mem = lock.sys.used_memory();
     let ram_percent = if total_mem > 0 {
-        ((used_mem as f64 / total_mem as f64) * 100.0).round().clamp(0.0, 100.0) as u32
+        ((used_mem as f64 / total_mem as f64) * 100.0)
+            .round()
+            .clamp(0.0, 100.0) as u32
     } else {
         0
     };
@@ -230,7 +236,9 @@ pub fn get_storage_info(filter_drive: Option<&str>) -> StorageInfo {
         let avail = disk.available_space();
         let used = total.saturating_sub(avail);
         let used_pct = if total > 0 {
-            ((used as f64 / total as f64) * 100.0).round().clamp(0.0, 100.0) as u32
+            ((used as f64 / total as f64) * 100.0)
+                .round()
+                .clamp(0.0, 100.0) as u32
         } else {
             0
         };
@@ -250,12 +258,16 @@ pub fn get_storage_info(filter_drive: Option<&str>) -> StorageInfo {
 
     let (chosen_total, chosen_avail, chosen_pct) = if let Some(target) = filter_drive {
         let normalized = target.to_uppercase();
-        if let Some(d) = drives.iter().find(|d| d.drive.to_uppercase() == normalized || d.drive.to_uppercase().starts_with(&normalized)) {
+        if let Some(d) = drives.iter().find(|d| {
+            d.drive.to_uppercase() == normalized || d.drive.to_uppercase().starts_with(&normalized)
+        }) {
             (d.total_bytes, d.available_bytes, d.used_percent)
         } else {
             let used = agg_total.saturating_sub(agg_avail);
             let pct = if agg_total > 0 {
-                ((used as f64 / agg_total as f64) * 100.0).round().clamp(0.0, 100.0) as u32
+                ((used as f64 / agg_total as f64) * 100.0)
+                    .round()
+                    .clamp(0.0, 100.0) as u32
             } else {
                 0
             };
@@ -263,12 +275,21 @@ pub fn get_storage_info(filter_drive: Option<&str>) -> StorageInfo {
         }
     } else {
         // Primary drive (C:) or aggregate
-        if let Some(c_drive) = drives.iter().find(|d| d.drive.to_uppercase().starts_with("C")) {
-            (c_drive.total_bytes, c_drive.available_bytes, c_drive.used_percent)
+        if let Some(c_drive) = drives
+            .iter()
+            .find(|d| d.drive.to_uppercase().starts_with("C"))
+        {
+            (
+                c_drive.total_bytes,
+                c_drive.available_bytes,
+                c_drive.used_percent,
+            )
         } else {
             let used = agg_total.saturating_sub(agg_avail);
             let pct = if agg_total > 0 {
-                ((used as f64 / agg_total as f64) * 100.0).round().clamp(0.0, 100.0) as u32
+                ((used as f64 / agg_total as f64) * 100.0)
+                    .round()
+                    .clamp(0.0, 100.0) as u32
             } else {
                 0
             };
@@ -291,7 +312,9 @@ pub fn get_storage_info(filter_drive: Option<&str>) -> StorageInfo {
 pub fn list_drives() -> Vec<DriveListItem> {
     let disks = Disks::new_with_refreshed_list();
     let mut list = Vec::new();
-    let sys_drive_env = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string()).to_uppercase();
+    let sys_drive_env = std::env::var("SystemDrive")
+        .unwrap_or_else(|_| "C:".to_string())
+        .to_uppercase();
 
     for disk in disks.list() {
         let mount_str = disk.mount_point().to_string_lossy().to_string();
@@ -361,7 +384,11 @@ pub fn get_top_processes(by: &str, limit: usize) -> Vec<ProcessItem> {
         .collect();
 
     if by == "cpu" {
-        procs.sort_by(|a, b| b.cpu_percent.partial_cmp(&a.cpu_percent).unwrap_or(std::cmp::Ordering::Equal));
+        procs.sort_by(|a, b| {
+            b.cpu_percent
+                .partial_cmp(&a.cpu_percent)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
     } else {
         procs.sort_by(|a, b| b.memory_bytes.cmp(&a.memory_bytes));
     }

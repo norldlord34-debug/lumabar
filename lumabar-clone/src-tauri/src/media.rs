@@ -162,7 +162,9 @@ pub fn get_sound_settings() -> serde_json::Value {
 }
 
 pub fn set_sound_settings(enabled: Option<bool>, tone: Option<&str>) -> serde_json::Value {
-    let valid_tone = tone.filter(|id| tone_alias(id).is_some()).map(str::to_string);
+    let valid_tone = tone
+        .filter(|id| tone_alias(id).is_some())
+        .map(str::to_string);
     crate::settings::save_settings(|settings| {
         if let Some(enabled) = enabled {
             settings.alert_sound_enabled = Some(enabled);
@@ -262,7 +264,14 @@ $obj | ConvertTo-Json -Compress
 "#;
 
     let output = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            script,
+        ])
         .creation_flags(0x08000000) // CREATE_NO_WINDOW
         .output()
         .ok()?;
@@ -361,7 +370,10 @@ mod tests {
         let active = state["sessionActive"].as_bool().unwrap();
         if !active {
             // An idle player must not report a fabricated title.
-            assert!(state["title"].is_null(), "idle media state must not invent a title");
+            assert!(
+                state["title"].is_null(),
+                "idle media state must not invent a title"
+            );
         } else {
             assert!(state["sourceApp"].is_string());
         }
@@ -413,9 +425,6 @@ mod tests {
         let invalid = set_sound_settings(None, Some("not-a-real-tone"));
         assert_eq!(invalid["tone"], tone);
 
-        let _ = set_sound_settings(
-            original["enabled"].as_bool(),
-            original["tone"].as_str(),
-        );
+        let _ = set_sound_settings(original["enabled"].as_bool(), original["tone"].as_str());
     }
 }

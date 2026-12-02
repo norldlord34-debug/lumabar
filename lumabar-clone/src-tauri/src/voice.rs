@@ -120,7 +120,12 @@ fn get_voice_dir() -> PathBuf {
     dir
 }
 
-fn create_wav_header(data_size: u32, sample_rate: u32, channels: u16, bits_per_sample: u16) -> [u8; 44] {
+fn create_wav_header(
+    data_size: u32,
+    sample_rate: u32,
+    channels: u16,
+    bits_per_sample: u16,
+) -> [u8; 44] {
     let mut header = [0u8; 44];
     let byte_rate = sample_rate * channels as u32 * (bits_per_sample as u32 / 8);
     let block_align = channels * (bits_per_sample / 8);
@@ -169,14 +174,7 @@ fn capture_loop(
         };
 
         let mut handle: HWAVEIN = 0;
-        let result = waveInOpen(
-            &mut handle,
-            WAVE_MAPPER,
-            &format,
-            0,
-            0,
-            CALLBACK_NULL,
-        );
+        let result = waveInOpen(&mut handle, WAVE_MAPPER, &format, 0, 0, CALLBACK_NULL);
         if result != MMSYSERR_NOERROR || handle == 0 {
             if let Ok(mut f) = failure.lock() {
                 *f = Some(format!("waveInOpen failed with code {}", result));
@@ -302,8 +300,12 @@ pub fn voice_record_start(custom_id: Option<&str>) -> serde_json::Value {
     let started = Arc::new(AtomicBool::new(false));
     let failure = Arc::new(Mutex::new(None::<String>));
 
-    let (stop_c, samples_c, started_c, failure_c) =
-        (stop.clone(), samples.clone(), started.clone(), failure.clone());
+    let (stop_c, samples_c, started_c, failure_c) = (
+        stop.clone(),
+        samples.clone(),
+        started.clone(),
+        failure.clone(),
+    );
 
     let join = std::thread::Builder::new()
         .name("lumabar-voice-capture".to_string())
@@ -634,7 +636,11 @@ mod tests {
 
             let list = voice_list();
             assert!(list.as_array().unwrap().iter().any(|m| m["id"] == test_id));
-            assert!(list.as_array().unwrap().iter().any(|m| m["duration_ms"].as_u64().unwrap() > 0));
+            assert!(list
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["duration_ms"].as_u64().unwrap() > 0));
 
             let del = voice_delete(test_id);
             assert_eq!(del["deleted"], true);
@@ -642,8 +648,10 @@ mod tests {
         } else {
             // No microphone: must fail loudly, and must not leave a fake memo.
             assert_eq!(status, "error");
-            assert!(start["message"].as_str().unwrap().contains("capture")
-                || start["message"].as_str().unwrap().contains("device"));
+            assert!(
+                start["message"].as_str().unwrap().contains("capture")
+                    || start["message"].as_str().unwrap().contains("device")
+            );
             let dir = get_voice_dir();
             assert!(!dir.join(format!("{}.wav", test_id)).exists());
         }

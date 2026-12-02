@@ -1,10 +1,10 @@
 use crate::{
-    ai_usage, crypto, file_index, forex, github, journal, jump_list, leetcode, media, network,
-    overlay, radios, screen_time, settings, storage_scan, sysinfo_monitor, system, taskbar_badges,
-    tray_bar, unsplash, voice, weather, whatsapp, win32,
+    ai_usage, claude_local, crypto, file_index, forex, github, journal, jump_list, leetcode, media,
+    network, overlay, radios, satellite, screen_time, settings, stocks, storage_scan,
+    sysinfo_monitor, system, taskbar_badges, tray_bar, unsplash, voice, weather, whatsapp, win32,
 };
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::sync::Once;
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 
@@ -149,29 +149,57 @@ fn dock_window_target(
     (target_x, target_y)
 }
 
+/// Effective DPR of the monitor the window is currently on: the Windows
+/// native scale times the Windows text scale.
+fn dock_dpr_for(window: &tauri::WebviewWindow) -> f64 {
+    window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .map(|monitor| crate::official_data::dock_dpr(monitor.scale_factor()))
+        .or_else(|| {
+            window
+                .outer_size()
+                .ok()
+                .map(|_size| crate::official_data::dock_dpr(window.scale_factor().unwrap_or(1.0)))
+        })
+        .unwrap_or(1.0)
+}
+
 pub fn reposition_dock(app: &AppHandle) {
     if let Some(main_win) = app.get_webview_window("main") {
         if let Ok(Some(monitor)) = main_win.current_monitor() {
-            let scale = monitor.scale_factor();
-            let outer_size = main_win
-                .outer_size()
-                .unwrap_or(tauri::PhysicalSize::new(880, 92));
+            let native = monitor.scale_factor();
+            let _ = main_win.set_zoom(crate::official_data::dock_zoom(native));
+            let dpr = crate::official_data::dock_dpr(monitor.scale_factor());
+            let (phys_w, phys_h) = crate::official_data::dock_physical_size(
+                monitor.size().width,
+                monitor.scale_factor(),
+            );
             let lift = win32::DOCK_LIFT.load(std::sync::atomic::Ordering::SeqCst);
             let (target_x, target_y) = dock_window_target(
                 *monitor.position(),
                 *monitor.size(),
-                outer_size.width as i32,
-                outer_size.height as i32,
-                scale,
+                phys_w,
+                phys_h,
+                dpr,
                 win32::DOCK_AT_TOP.load(std::sync::atomic::Ordering::SeqCst),
                 win32::DOCK_IS_HIDDEN.load(std::sync::atomic::Ordering::SeqCst),
-                (lift as f64 * scale).round() as i32,
+                (lift as f64 * dpr).round() as i32,
             );
-            let _ = main_win.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
-                target_x, target_y,
-            )));
+            #[cfg(target_os = "windows")]
+            if let Ok(hwnd) = main_win.hwnd() {
+                let _ = win32::set_window_pos_dock(
+                    hwnd.0 as win32::HWND,
+                    target_x,
+                    target_y,
+                    phys_w,
+                    phys_h,
+                );
+            }
         }
     }
+    satellite::reposition(app);
 }
 
 fn display_id(monitor: &tauri::Monitor, index: usize) -> String {
@@ -212,7 +240,10 @@ fn list_dock_displays(app: &AppHandle) -> serde_json::Value {
             "id": "primary",
             "name": "Primary Display",
             "current": true,
-            "primary": true
+            "primary": true,
+            "width": 0,
+            "height": 0,
+            "docked": true
         }]);
     }
 
@@ -222,12 +253,17 @@ fn list_dock_displays(app: &AppHandle) -> serde_json::Value {
     let primary_pos = primary.as_ref().map(|monitor| *monitor.position());
     let current_name = current.as_ref().and_then(|monitor| monitor.name().cloned());
     let primary_name = primary.as_ref().and_then(|monitor| monitor.name().cloned());
+    let settings = settings::load_settings();
+    let all = settings.dock_display_all.unwrap_or(false);
+    let chosen = settings.dock_display.clone();
+    let docked_map = settings.dock_displays.clone();
 
     let displays: Vec<serde_json::Value> = monitors
         .iter()
         .enumerate()
         .map(|(index, monitor)| {
             let name = monitor.name().cloned().filter(|name| !name.is_empty());
+            let id = display_id(monitor, index);
             let is_current = match (&current_name, &name) {
                 (Some(a), Some(b)) => a == b,
                 _ => current_pos == Some(*monitor.position()),
@@ -236,11 +272,20 @@ fn list_dock_displays(app: &AppHandle) -> serde_json::Value {
                 (Some(a), Some(b)) => a == b,
                 _ => primary_pos == Some(*monitor.position()),
             };
+            let explicit = docked_map.get(&id).copied();
+            let docked = if all {
+                explicit.unwrap_or(true)
+            } else {
+                chosen.as_deref() == Some(id.as_str()) || (chosen.is_none() && is_current)
+            };
             serde_json::json!({
-                "id": display_id(monitor, index),
+                "id": id,
                 "name": display_label(name.as_deref(), index),
                 "current": is_current,
-                "primary": is_primary
+                "primary": is_primary,
+                "width": monitor.size().width,
+                "height": monitor.size().height,
+                "docked": docked
             })
         })
         .collect();
@@ -280,24 +325,95 @@ fn set_dock_display(app: &AppHandle, payload: &serde_json::Value) -> serde_json:
         });
     };
 
-    let scale = monitor.scale_factor();
-    let outer = window
-        .outer_size()
-        .unwrap_or(tauri::PhysicalSize::new(880, 92));
+    let native = monitor.scale_factor();
+    let _ = window.set_zoom(crate::official_data::dock_zoom(native));
+    let dpr = crate::official_data::dock_dpr(monitor.scale_factor());
+    let (phys_w, phys_h) =
+        crate::official_data::dock_physical_size(monitor.size().width, monitor.scale_factor());
     let lift = win32::DOCK_LIFT.load(std::sync::atomic::Ordering::SeqCst);
     let (x, y) = dock_window_target(
         *monitor.position(),
         *monitor.size(),
-        outer.width as i32,
-        outer.height as i32,
-        scale,
+        phys_w,
+        phys_h,
+        dpr,
         win32::DOCK_AT_TOP.load(std::sync::atomic::Ordering::SeqCst),
         win32::DOCK_IS_HIDDEN.load(std::sync::atomic::Ordering::SeqCst),
-        (lift as f64 * scale).round() as i32,
+        (lift as f64 * dpr).round() as i32,
     );
-    let _ = window.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(x, y)));
+    let _ = window.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(
+        phys_w as u32,
+        phys_h as u32,
+    )));
+    let _ = window.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
+        x, y,
+    )));
+    settings::save_settings(|settings| {
+        settings.dock_display = Some(id.to_string());
+        settings.dock_display_all = Some(false);
+        settings.dock_displays.insert(id.to_string(), true);
+    });
+    crate::official_data::sync_dock_monitor();
+    satellite::sync(app);
 
     serde_json::json!({ "ok": true, "id": id })
+}
+
+fn dock_display_all() -> bool {
+    settings::load_settings().dock_display_all.unwrap_or(false)
+}
+
+fn set_dock_display_all(app: &AppHandle, payload: &serde_json::Value) -> serde_json::Value {
+    let all = payload
+        .get("all")
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false);
+    settings::save_settings(|settings| {
+        settings.dock_display_all = Some(all);
+        if all {
+            settings.dock_displays.clear();
+        }
+    });
+    crate::official_data::sync_dock_monitor();
+    satellite::sync(app);
+    serde_json::json!({ "ok": true, "all": all })
+}
+
+fn set_dock_display_docked(app: &AppHandle, payload: &serde_json::Value) -> serde_json::Value {
+    let id = payload
+        .get("id")
+        .and_then(|value| value.as_str())
+        .unwrap_or("");
+    let docked = payload
+        .get("docked")
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false);
+    if id.is_empty() {
+        return serde_json::json!({ "ok": false, "message": "missing display id" });
+    }
+    // Outside All mode there is only one dock: checking a screen moves `main`
+    // there instead of leaving the flag set with no window behind it.
+    if docked && !settings::load_settings().dock_display_all.unwrap_or(false) {
+        return set_dock_display(app, payload);
+    }
+    settings::save_settings(|settings| {
+        // In All mode this is a per-screen checkbox: keep the mode and just
+        // record the screen, so unchecking one monitor leaves the others
+        // docked. Single-screen mode stays single-screen.
+        settings.dock_displays.insert(id.to_string(), docked);
+        if docked {
+            settings.dock_display = Some(id.to_string());
+        } else if settings.dock_display.as_deref() == Some(id) {
+            settings.dock_display = settings
+                .dock_displays
+                .iter()
+                .find(|(other, on)| other.as_str() != id && **on)
+                .map(|(other, _)| other.clone());
+        }
+    });
+    crate::official_data::sync_dock_monitor();
+    satellite::sync(app);
+    serde_json::json!({ "ok": true, "id": id, "docked": docked })
 }
 
 /// The dock computes the hover-label position in physical pixels relative to
@@ -324,7 +440,11 @@ fn show_hover_label_at(
     serde_json::Value::Null
 }
 
-pub fn handle_command(app: &AppHandle, cmd: &str, payload: &serde_json::Value) -> serde_json::Value {
+pub fn handle_command(
+    app: &AppHandle,
+    cmd: &str,
+    payload: &serde_json::Value,
+) -> serde_json::Value {
     match cmd {
         "popover_ready" => {
             if let Ok(mut st) = POPOVER_STATE.lock() {
@@ -339,7 +459,10 @@ pub fn handle_command(app: &AppHandle, cmd: &str, payload: &serde_json::Value) -
                     .and_then(|v| v.as_str())
                     .unwrap_or("menu")
                     .to_string();
-                let focus = payload.get("focus").and_then(|v| v.as_bool()).unwrap_or(true);
+                let focus = payload
+                    .get("focus")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
                 // DWM thumbnails are composed straight onto this window, so a
                 // leftover app-window preview would be painted over whatever
                 // panel opens next (a solid tile floating above the settings).
@@ -508,16 +631,22 @@ pub fn handle_command(app: &AppHandle, cmd: &str, payload: &serde_json::Value) -
                 let mut placed = false;
                 #[cfg(target_os = "windows")]
                 if let Ok(hwnd) = menu.hwnd() {
-                    placed = win32::set_window_pos_dock(hwnd.0 as win32::HWND, win_x, win_y, win_w, win_h);
+                    placed = win32::set_window_pos_dock(
+                        hwnd.0 as win32::HWND,
+                        win_x,
+                        win_y,
+                        win_w,
+                        win_h,
+                    );
                 }
                 if !placed {
                     let _ = menu.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(
                         win_w.max(1) as u32,
                         win_h.max(1) as u32,
                     )));
-                    let _ = menu.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
-                        win_x, win_y,
-                    )));
+                    let _ = menu.set_position(tauri::Position::Physical(
+                        tauri::PhysicalPosition::new(win_x, win_y),
+                    ));
                 }
                 let _ = app.emit_to(
                     "menu",
@@ -547,18 +676,30 @@ pub fn handle_command(app: &AppHandle, cmd: &str, payload: &serde_json::Value) -
             serde_json::Value::Null
         }
         "dock_headroom" => {
-            let headroom = payload.get("headroom").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let open = payload.get("open").and_then(|v| v.as_bool()).unwrap_or(false);
-            win32::DOCK_HEADROOM.store(headroom.round() as i32, std::sync::atomic::Ordering::SeqCst);
+            let headroom = payload
+                .get("headroom")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let open = payload
+                .get("open")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            win32::DOCK_HEADROOM
+                .store(headroom.round() as i32, std::sync::atomic::Ordering::SeqCst);
             win32::DOCK_OPEN.store(open, std::sync::atomic::Ordering::SeqCst);
 
             if let Some(main_win) = app.get_webview_window("main") {
                 #[cfg(target_os = "windows")]
                 if let Ok(hwnd) = main_win.hwnd() {
-                    let scale = main_win.scale_factor().unwrap_or(1.0);
-                    let phys_headroom = (headroom * scale).round() as i32;
+                    let dpr = dock_dpr_for(&main_win);
+                    let phys_headroom = (headroom * dpr).round() as i32;
                     let at_top = win32::DOCK_AT_TOP.load(std::sync::atomic::Ordering::SeqCst);
-                    win32::update_dock_window_region(hwnd.0 as win32::HWND, phys_headroom, open, at_top);
+                    win32::update_dock_window_region(
+                        hwnd.0 as win32::HWND,
+                        phys_headroom,
+                        open,
+                        at_top,
+                    );
                 }
             }
             serde_json::Value::Null
@@ -568,93 +709,85 @@ pub fn handle_command(app: &AppHandle, cmd: &str, payload: &serde_json::Value) -
                 let height = payload.get("height").and_then(|v| v.as_f64());
                 let explicit_w = payload.get("width").and_then(|v| v.as_f64());
                 let at_top = win32::DOCK_AT_TOP.load(std::sync::atomic::Ordering::SeqCst);
-                if let Some(h) = height {
-                    let clamped_h = h.max(48.0);
+                if let (Some(h), Ok(Some(monitor))) = (height, main_win.current_monitor()) {
+                    let _ = h;
+                    let native = monitor.scale_factor();
+                    let _ = main_win.set_zoom(crate::official_data::dock_zoom(native));
+                    let dpr = crate::official_data::dock_dpr(monitor.scale_factor());
+                    let (forced_w, forced_h) = crate::official_data::dock_physical_size(
+                        monitor.size().width,
+                        monitor.scale_factor(),
+                    );
                     let mut positioned = false;
                     #[cfg(target_os = "windows")]
-                    if let (Ok(hwnd), Ok(Some(monitor))) =
-                        (main_win.hwnd(), main_win.current_monitor())
-                    {
-                        let scale = main_win
-                            .scale_factor()
-                            .unwrap_or_else(|_| monitor.scale_factor());
+                    if let Ok(hwnd) = main_win.hwnd() {
                         let mon_pos = monitor.position();
                         let mon_size = monitor.size();
-                        let mon_w_logical = mon_size.width as f64 / scale;
-                        // The dock surface is full-width (like the original): the
-                        // bar centres itself inside it. Letting the frontend
-                        // shrink the window to the bar's old width clipped the
-                        // right end of the bar once the widget row was wider.
-                        let target_w = explicit_w.unwrap_or(mon_w_logical).max(mon_w_logical);
-                        let phys_w = (target_w * scale).round() as i32;
-                        let phys_h = (clamped_h * scale).round() as i32;
+                        // Full monitor width; the height comes from the same DPR.
+                        let _ = explicit_w;
                         let lift = win32::DOCK_LIFT.load(std::sync::atomic::Ordering::SeqCst);
-                        let phys_lift = (lift as f64 * scale).round() as i32;
+                        let phys_lift = (lift as f64 * dpr).round() as i32;
                         let is_hidden =
                             win32::DOCK_IS_HIDDEN.load(std::sync::atomic::Ordering::SeqCst);
                         let (target_x, target_y) = dock_window_target(
-                            *mon_pos,
-                            *mon_size,
-                            phys_w,
-                            phys_h,
-                            scale,
-                            at_top,
-                            is_hidden,
+                            *mon_pos, *mon_size, forced_w, forced_h, dpr, at_top, is_hidden,
                             phys_lift,
                         );
                         positioned = win32::set_window_pos_dock(
                             hwnd.0 as win32::HWND,
                             target_x,
                             target_y,
-                            phys_w,
-                            phys_h,
+                            forced_w,
+                            forced_h,
                         );
                     }
                     if !positioned {
-                        let (mon_w_logical, _mon_h_logical) = main_win
-                            .current_monitor()
-                            .ok()
-                            .flatten()
-                            .map(|m| {
-                                let scale = main_win.scale_factor().unwrap_or_else(|_| m.scale_factor());
-                                (
-                                    m.size().width as f64 / scale,
-                                    m.size().height as f64 / scale,
-                                )
-                            })
-                            .unwrap_or((1920.0, 1080.0));
-                        let target_w = explicit_w.unwrap_or(mon_w_logical).max(mon_w_logical);
-                        let _ = main_win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
-                            target_w,
-                            clamped_h,
+                        let _ = explicit_w;
+                        let _ = main_win.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(
+                            forced_w as u32,
+                            forced_h as u32,
                         )));
                         reposition_dock(app);
                     }
                     #[cfg(target_os = "windows")]
                     if let Ok(hwnd) = main_win.hwnd() {
-                        let scale = main_win.scale_factor().unwrap_or(1.0);
-                        let logical_headroom = win32::DOCK_HEADROOM.load(std::sync::atomic::Ordering::SeqCst);
-                        let phys_headroom = (logical_headroom as f64 * scale).round() as i32;
+                        let logical_headroom =
+                            win32::DOCK_HEADROOM.load(std::sync::atomic::Ordering::SeqCst);
+                        let phys_headroom = (logical_headroom as f64 * dpr).round() as i32;
                         let open = win32::DOCK_OPEN.load(std::sync::atomic::Ordering::SeqCst);
-                        win32::update_dock_window_region(hwnd.0 as win32::HWND, phys_headroom, open, at_top);
+                        win32::update_dock_window_region(
+                            hwnd.0 as win32::HWND,
+                            phys_headroom,
+                            open,
+                            at_top,
+                        );
                     }
                 }
             }
             serde_json::Value::Null
         }
         "dock_snap" => {
-            let edge = payload.get("edge").and_then(|v| v.as_str()).unwrap_or("bottom");
+            let edge = payload
+                .get("edge")
+                .and_then(|v| v.as_str())
+                .unwrap_or("bottom");
             let at_top = edge == "top";
             win32::DOCK_AT_TOP.store(at_top, std::sync::atomic::Ordering::SeqCst);
             reposition_dock(app);
             if let Some(main_win) = app.get_webview_window("main") {
                 #[cfg(target_os = "windows")]
                 if let Ok(hwnd) = main_win.hwnd() {
-                    let scale = main_win.scale_factor().unwrap_or(1.0);
-                    let logical_headroom = win32::DOCK_HEADROOM.load(std::sync::atomic::Ordering::SeqCst);
-                    let phys_headroom = (logical_headroom as f64 * scale).round() as i32;
+                    let dpr = dock_dpr_for(&main_win);
+                    let logical_headroom =
+                        win32::DOCK_HEADROOM.load(std::sync::atomic::Ordering::SeqCst);
+                    let phys_headroom = (logical_headroom as f64 * dpr).round() as i32;
                     let open = win32::DOCK_OPEN.load(std::sync::atomic::Ordering::SeqCst);
-                    win32::update_dock_window_region(hwnd.0 as win32::HWND, phys_headroom, open, at_top);
+                    win32::update_dock_window_region(
+                        hwnd.0 as win32::HWND,
+                        phys_headroom,
+                        open,
+                        at_top,
+                    );
                 }
             }
             serde_json::Value::Null
@@ -663,7 +796,10 @@ pub fn handle_command(app: &AppHandle, cmd: &str, payload: &serde_json::Value) -
             // Mirrors the original: while lumabar runs the Windows taskbar is
             // either hidden or left on auto-hide; the previous shell state is
             // snapshotted and restored when the app exits.
-            let hidden = payload.get("hidden").and_then(|v| v.as_bool()).unwrap_or(true);
+            let hidden = payload
+                .get("hidden")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
             win32::apply_taskbar_mode(hidden);
             settings::save_settings(|s| {
                 s.taskbar_mode = Some(if hidden {
@@ -679,8 +815,11 @@ pub fn handle_command(app: &AppHandle, cmd: &str, payload: &serde_json::Value) -
             // capture, which is also what stops the glass from sampling its
             // own pixels. Turning the switch on removes that exclusion.
             let on = payload.get("on").and_then(|v| v.as_bool()).unwrap_or(false);
-            if let Some(main_win) = app.get_webview_window("main") {
-                if let Ok(hwnd) = main_win.hwnd() {
+            for (label, win) in app.webview_windows() {
+                if label != "main" && !label.starts_with("dock-") {
+                    continue;
+                }
+                if let Ok(hwnd) = win.hwnd() {
                     win32::set_capture_exclusion(
                         hwnd.0 as win32::HWND,
                         !on && !win32::capture_allowed(),
@@ -691,7 +830,10 @@ pub fn handle_command(app: &AppHandle, cmd: &str, payload: &serde_json::Value) -
         }
         "glass_release_hold" => serde_json::Value::Null,
         "dock_set_autohide" => {
-            let enabled = payload.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+            let enabled = payload
+                .get("enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             win32::DOCK_AUTOHIDE.store(enabled, std::sync::atomic::Ordering::SeqCst);
             if !enabled && win32::DOCK_IS_HIDDEN.load(std::sync::atomic::Ordering::SeqCst) {
                 win32::DOCK_IS_HIDDEN.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -715,7 +857,10 @@ pub fn handle_command(app: &AppHandle, cmd: &str, payload: &serde_json::Value) -
             serde_json::Value::Null
         }
         "dock_autohide_hidden" => {
-            let hidden = payload.get("hidden").and_then(|v| v.as_bool()).unwrap_or(false);
+            let hidden = payload
+                .get("hidden")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             win32::DOCK_IS_HIDDEN.store(hidden, std::sync::atomic::Ordering::SeqCst);
             reposition_dock(app);
             serde_json::Value::Null
@@ -731,7 +876,8 @@ pub fn handle_command(app: &AppHandle, cmd: &str, payload: &serde_json::Value) -
                 }
                 "leave" => {
                     let autohide = win32::DOCK_AUTOHIDE.load(std::sync::atomic::Ordering::SeqCst);
-                    let smart_hide = win32::DOCK_SMART_HIDE.load(std::sync::atomic::Ordering::SeqCst);
+                    let smart_hide =
+                        win32::DOCK_SMART_HIDE.load(std::sync::atomic::Ordering::SeqCst);
                     let open = win32::DOCK_OPEN.load(std::sync::atomic::Ordering::SeqCst);
                     if (autohide || smart_hide) && !open {
                         win32::DOCK_IS_HIDDEN.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -813,7 +959,11 @@ pub fn handle_command(app: &AppHandle, cmd: &str, payload: &serde_json::Value) -
                             bottom,
                         };
                         if dest_hwnd != 0 {
-                            let _ = win32::register_dwm_thumbnail(dest_hwnd, src_hwnd as win32::HWND, dest_rect);
+                            let _ = win32::register_dwm_thumbnail(
+                                dest_hwnd,
+                                src_hwnd as win32::HWND,
+                                dest_rect,
+                            );
                         }
                         rects.push(serde_json::json!({
                             "x": x,
@@ -831,17 +981,24 @@ pub fn handle_command(app: &AppHandle, cmd: &str, payload: &serde_json::Value) -
             serde_json::Value::Null
         }
         "resize_app_windows_preview" => {
-            let count = payload.get("windowCount").and_then(|v| v.as_i64()).unwrap_or(1) as usize;
+            let count = payload
+                .get("windowCount")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(1) as usize;
             let n = count.clamp(1, 4);
             let target_w = (n * 232 + (n - 1) * 10 + 4) as f64;
             let target_h = 172.0;
             if let Some(popover) = app.get_webview_window("popover") {
-                let _ = popover.set_size(tauri::Size::Logical(tauri::LogicalSize::new(target_w, target_h)));
+                let _ = popover.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
+                    target_w, target_h,
+                )));
                 if let Some(left) = payload.get("left").and_then(|v| v.as_f64()) {
                     if let Ok(pos) = popover.outer_position() {
                         let scale = popover.scale_factor().unwrap_or(1.0);
                         let phys_x = (left * scale).round() as i32;
-                        let _ = popover.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(phys_x, pos.y)));
+                        let _ = popover.set_position(tauri::Position::Physical(
+                            tauri::PhysicalPosition::new(phys_x, pos.y),
+                        ));
                     }
                 }
             }
@@ -854,8 +1011,16 @@ pub fn handle_command(app: &AppHandle, cmd: &str, payload: &serde_json::Value) -
             serde_json::Value::Null
         }
         "window_rect_at" => {
-            let x = payload.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0).round() as i32;
-            let y = payload.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0).round() as i32;
+            let x = payload
+                .get("x")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0)
+                .round() as i32;
+            let y = payload
+                .get("y")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0)
+                .round() as i32;
             if let Some(info) = win32::get_window_rect_at(x, y) {
                 serde_json::to_value(info).unwrap_or(serde_json::Value::Null)
             } else {
@@ -876,7 +1041,9 @@ pub fn handle_command(app: &AppHandle, cmd: &str, payload: &serde_json::Value) -
                     st.kind = "capture".to_string();
                 }
                 let (vx, vy, vw, vh) = win32::get_screen_bounds();
-                let _ = popover.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(vx, vy)));
+                let _ = popover.set_position(tauri::Position::Physical(
+                    tauri::PhysicalPosition::new(vx, vy),
+                ));
                 let _ = popover.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(
                     vw.max(1) as u32,
                     vh.max(1) as u32,
@@ -917,10 +1084,26 @@ pub fn handle_command(app: &AppHandle, cmd: &str, payload: &serde_json::Value) -
             }
         }
         "capture_region" => {
-            let x = payload.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0).round() as i32;
-            let y = payload.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0).round() as i32;
-            let w = payload.get("width").and_then(|v| v.as_f64()).unwrap_or(100.0).round() as i32;
-            let h = payload.get("height").and_then(|v| v.as_f64()).unwrap_or(100.0).round() as i32;
+            let x = payload
+                .get("x")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0)
+                .round() as i32;
+            let y = payload
+                .get("y")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0)
+                .round() as i32;
+            let w = payload
+                .get("width")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(100.0)
+                .round() as i32;
+            let h = payload
+                .get("height")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(100.0)
+                .round() as i32;
             let cap = win32::capture_and_save_rect(x, y, w, h);
             if let Some((path, width, height)) = cap {
                 serde_json::json!({ "path": path, "width": width, "height": height })
@@ -929,8 +1112,16 @@ pub fn handle_command(app: &AppHandle, cmd: &str, payload: &serde_json::Value) -
             }
         }
         "capture_window_at" => {
-            let x = payload.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0).round() as i32;
-            let y = payload.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0).round() as i32;
+            let x = payload
+                .get("x")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0)
+                .round() as i32;
+            let y = payload
+                .get("y")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0)
+                .round() as i32;
             if let Some(rect) = win32::get_window_rect_at(x, y) {
                 let cap = win32::capture_and_save_rect(rect.x, rect.y, rect.width, rect.height);
                 if let Some((path, width, height)) = cap {
@@ -966,13 +1157,15 @@ pub fn handle_command(app: &AppHandle, cmd: &str, payload: &serde_json::Value) -
         "voice_list" => voice::voice_list(),
         "dock_ask" => handle_dock_ask(payload),
         "hover_label_show" => {
-            let image = payload.get("image").and_then(|v| v.as_str()).map(String::from);
+            let image = payload
+                .get("image")
+                .and_then(|v| v.as_str())
+                .map(String::from);
             let x = payload.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let y = payload.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
             // The dock sends viewport-relative physical pixels; the overlay is
             // placed in screen pixels, so shift it by the dock's origin.
-            let origin = app
-                .get_webview_window("main")
+            let origin = satellite::active_window(app)
                 .and_then(|w| w.outer_position().ok())
                 .map(|p| (p.x, p.y))
                 .unwrap_or((0, 0));
@@ -980,6 +1173,29 @@ pub fn handle_command(app: &AppHandle, cmd: &str, payload: &serde_json::Value) -
         }
         "list_dock_displays" => list_dock_displays(app),
         "set_dock_display" => set_dock_display(app, payload),
+        "dock_display_all" => serde_json::json!(dock_display_all()),
+        "set_dock_display_all" => set_dock_display_all(app, payload),
+        "set_dock_display_docked" => set_dock_display_docked(app, payload),
+        "file_copy" => {
+            let paths = payload_paths(payload);
+            let copied = win32::copy_files_to_clipboard(&paths);
+            serde_json::json!({ "ok": copied > 0, "copied": copied })
+        }
+        "file_drag" => {
+            let paths = payload_paths(payload);
+            let dragged = win32::drag_files(&paths);
+            serde_json::json!({ "ok": dragged, "paths": paths.len() })
+        }
+        // The original uploads feedback attachments to Vercel Blob with a
+        // short-lived token minted by its server. The clone has no such server,
+        // so the frontend gets an explicit refusal instead of a fake token
+        // (its upload path turns this into "upload failed" and still sends the
+        // text report through the local feedback_report command).
+        "feedback_upload_token" => serde_json::json!({
+            "token": "",
+            "pathname": "",
+            "error": "feedback attachment upload is unavailable in the local clone"
+        }),
         "quit_app" => {
             win32::restore_taskbar();
             app.exit(0);
@@ -998,6 +1214,25 @@ pub fn handle_command(app: &AppHandle, cmd: &str, payload: &serde_json::Value) -
         }
         _ => dispatch_command(cmd, payload),
     }
+}
+
+/// Extracts the stocks connect payload once and preserves the validation error
+/// as a rejection for the IPC layer. `dispatch_command` keeps a JSON fallback
+/// for app-less tests, but the real invoke path in `lib.rs` rejects with this
+/// message so the widget shows `connectError` instead of a false success.
+pub fn stocks_connect_command(payload: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let key = payload.get("apiKey").and_then(|v| v.as_str()).unwrap_or("");
+    let symbols: Vec<String> = payload
+        .get("symbols")
+        .and_then(|v| v.as_array())
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(|value| value.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    stocks::connect(key, &symbols)
 }
 
 pub fn dispatch_command(cmd: &str, payload: &serde_json::Value) -> serde_json::Value {
@@ -1044,6 +1279,30 @@ pub fn dispatch_command(cmd: &str, payload: &serde_json::Value) -> serde_json::V
             "state": "not_configured",
             "reason": "list_dock_displays needs the running app window"
         }),
+        "dock_display_all" => serde_json::json!(dock_display_all()),
+        "set_dock_display_all" => serde_json::json!({
+            "available": false,
+            "reason": "set_dock_display_all needs the running app window"
+        }),
+        "set_dock_display_docked" => serde_json::json!({
+            "available": false,
+            "reason": "set_dock_display_docked needs the running app window"
+        }),
+        "file_copy" => {
+            let paths = payload_paths(payload);
+            let copied = win32::copy_files_to_clipboard(&paths);
+            serde_json::json!({ "ok": copied > 0, "copied": copied })
+        }
+        "file_drag" => {
+            let paths = payload_paths(payload);
+            let dragged = win32::drag_files(&paths);
+            serde_json::json!({ "ok": dragged, "paths": paths.len() })
+        }
+        "feedback_upload_token" => serde_json::json!({
+            "token": "",
+            "pathname": "",
+            "error": "feedback attachment upload is unavailable in the local clone"
+        }),
         "dock_keys_ready" => serde_json::json!({
             "ok": false,
             "supported": false,
@@ -1051,8 +1310,9 @@ pub fn dispatch_command(cmd: &str, payload: &serde_json::Value) -> serde_json::V
             "reason": "Win+T and Win+1…0 are reserved by Explorer; LumaBar does not install a global keyboard hook",
             "events": ["dock-win-t", "dock-win-num"]
         }),
-        "dock_pill_keys"
-        | "dock_restore_after_reopen" | "dock_alive" | "dock_watch_keys" => serde_json::Value::Null,
+        "dock_pill_keys" | "dock_restore_after_reopen" | "dock_alive" | "dock_watch_keys" => {
+            serde_json::Value::Null
+        }
         "dock_hover_focus_enabled" => serde_json::json!(true),
         "is_left_mouse_down" => serde_json::json!(win32::is_left_mouse_down()),
         "dock_files_gone" => {
@@ -1113,12 +1373,19 @@ pub fn dispatch_command(cmd: &str, payload: &serde_json::Value) -> serde_json::V
         }
         "dock_ask" => handle_dock_ask(payload),
         "dock_set_autohide" => {
-            let enabled = payload.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+            let enabled = payload
+                .get("enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             win32::DOCK_AUTOHIDE.store(enabled, std::sync::atomic::Ordering::SeqCst);
             serde_json::Value::Null
         }
         "dock_set_smart_hide" => {
-            let on = payload.get("on").or_else(|| payload.get("enabled")).and_then(|v| v.as_bool()).unwrap_or(false);
+            let on = payload
+                .get("on")
+                .or_else(|| payload.get("enabled"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             win32::DOCK_SMART_HIDE.store(on, std::sync::atomic::Ordering::SeqCst);
             serde_json::Value::Null
         }
@@ -1128,7 +1395,10 @@ pub fn dispatch_command(cmd: &str, payload: &serde_json::Value) -> serde_json::V
             serde_json::Value::Null
         }
         "dock_autohide_hidden" => {
-            let hidden = payload.get("hidden").and_then(|v| v.as_bool()).unwrap_or(false);
+            let hidden = payload
+                .get("hidden")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             win32::DOCK_IS_HIDDEN.store(hidden, std::sync::atomic::Ordering::SeqCst);
             serde_json::Value::Null
         }
@@ -1146,10 +1416,26 @@ pub fn dispatch_command(cmd: &str, payload: &serde_json::Value) -> serde_json::V
             serde_json::Value::Null
         }
         "drag_ghost_show" => {
-            let normal = payload.get("normal").or_else(|| payload.get("normal_img")).and_then(|v| v.as_str()).map(String::from);
-            let remove = payload.get("remove").or_else(|| payload.get("remove_img")).and_then(|v| v.as_str()).map(String::from);
-            let hot_x = payload.get("hotX").or_else(|| payload.get("hot_x")).and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-            let hot_y = payload.get("hotY").or_else(|| payload.get("hot_y")).and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let normal = payload
+                .get("normal")
+                .or_else(|| payload.get("normal_img"))
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let remove = payload
+                .get("remove")
+                .or_else(|| payload.get("remove_img"))
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let hot_x = payload
+                .get("hotX")
+                .or_else(|| payload.get("hot_x"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0) as i32;
+            let hot_y = payload
+                .get("hotY")
+                .or_else(|| payload.get("hot_y"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0) as i32;
             overlay::show_drag_ghost(normal.as_deref(), remove.as_deref(), hot_x, hot_y);
             if let Ok(mut g) = DRAG_GHOST_STATE.lock() {
                 g.active = true;
@@ -1163,7 +1449,10 @@ pub fn dispatch_command(cmd: &str, payload: &serde_json::Value) -> serde_json::V
             serde_json::Value::Null
         }
         "drag_ghost_face" => {
-            let remove = payload.get("remove").and_then(|v| v.as_bool()).unwrap_or(false);
+            let remove = payload
+                .get("remove")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             overlay::set_drag_ghost_face(remove);
             if let Ok(mut g) = DRAG_GHOST_STATE.lock() {
                 g.remove_face = remove;
@@ -1171,7 +1460,10 @@ pub fn dispatch_command(cmd: &str, payload: &serde_json::Value) -> serde_json::V
             serde_json::Value::Null
         }
         "drag_ghost_hide" => {
-            let poof = payload.get("poof").and_then(|v| v.as_bool()).unwrap_or(false);
+            let poof = payload
+                .get("poof")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             overlay::hide_drag_ghost();
             if let Ok(mut g) = DRAG_GHOST_STATE.lock() {
                 g.active = false;
@@ -1180,7 +1472,10 @@ pub fn dispatch_command(cmd: &str, payload: &serde_json::Value) -> serde_json::V
             serde_json::Value::Null
         }
         "hover_label_show" => {
-            let image = payload.get("image").and_then(|v| v.as_str()).map(String::from);
+            let image = payload
+                .get("image")
+                .and_then(|v| v.as_str())
+                .map(String::from);
             let x = payload.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let y = payload.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
             show_hover_label_at(image, x, y, (0, 0))
@@ -1381,7 +1676,10 @@ pub fn dispatch_command(cmd: &str, payload: &serde_json::Value) -> serde_json::V
             serde_json::Value::Null
         }
         "resize_app_windows_preview" => {
-            let count = payload.get("windowCount").and_then(|v| v.as_i64()).unwrap_or(1) as usize;
+            let count = payload
+                .get("windowCount")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(1) as usize;
             let n = count.clamp(1, 4);
             let target_w = (n * 232 + (n - 1) * 10 + 4) as f64;
             let target_h = 172.0;
@@ -1394,8 +1692,16 @@ pub fn dispatch_command(cmd: &str, payload: &serde_json::Value) -> serde_json::V
             serde_json::Value::Null
         }
         "window_rect_at" => {
-            let x = payload.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0).round() as i32;
-            let y = payload.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0).round() as i32;
+            let x = payload
+                .get("x")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0)
+                .round() as i32;
+            let y = payload
+                .get("y")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0)
+                .round() as i32;
             if let Some(info) = win32::get_window_rect_at(x, y) {
                 serde_json::to_value(info).unwrap_or(serde_json::Value::Null)
             } else {
@@ -1756,7 +2062,10 @@ pub fn dispatch_command(cmd: &str, payload: &serde_json::Value) -> serde_json::V
             })
         }
         "wifi_networks" => {
-            let rescan = payload.get("rescan").and_then(|v| v.as_bool()).unwrap_or(false);
+            let rescan = payload
+                .get("rescan")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             network::wifi_networks(rescan)
         }
         "ethernet_adapters" => network::ethernet_adapters(),
@@ -1768,8 +2077,14 @@ pub fn dispatch_command(cmd: &str, payload: &serde_json::Value) -> serde_json::V
         "wifi_disconnect" => network::wifi_disconnect(),
         "bluetooth_devices" => network::bluetooth_devices(),
         "bluetooth_set_connected" => {
-            let addr = payload.get("address").and_then(|v| v.as_str()).unwrap_or("");
-            let conn = payload.get("connected").and_then(|v| v.as_bool()).unwrap_or(false);
+            let addr = payload
+                .get("address")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let conn = payload
+                .get("connected")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             network::bluetooth_set_connected(addr, conn)
         }
         "input_language_state" => win32::input_language_state(),
@@ -1792,16 +2107,28 @@ pub fn dispatch_command(cmd: &str, payload: &serde_json::Value) -> serde_json::V
             serde_json::to_value(places).unwrap_or(serde_json::json!([]))
         }
         "get_weather" => {
-            let lat = payload.get("latitude").and_then(|v| v.as_f64()).unwrap_or(40.4168);
-            let lon = payload.get("longitude").and_then(|v| v.as_f64()).unwrap_or(-3.7038);
+            let lat = payload
+                .get("latitude")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(40.4168);
+            let lon = payload
+                .get("longitude")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(-3.7038);
             let w = weather::get_weather(lat, lon);
             // Never substitute a plausible 20 °C reading when serialization
             // fails; the widget shows its error state instead.
             serde_json::to_value(w).unwrap_or(serde_json::Value::Null)
         }
         "get_weather_forecast" => {
-            let lat = payload.get("latitude").and_then(|v| v.as_f64()).unwrap_or(40.4168);
-            let lon = payload.get("longitude").and_then(|v| v.as_f64()).unwrap_or(-3.7038);
+            let lat = payload
+                .get("latitude")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(40.4168);
+            let lon = payload
+                .get("longitude")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(-3.7038);
             let f = weather::get_weather_forecast(lat, lon);
             serde_json::to_value(f).unwrap_or(serde_json::json!({
                 "utcOffsetSecs": 0,
@@ -1827,15 +2154,17 @@ pub fn dispatch_command(cmd: &str, payload: &serde_json::Value) -> serde_json::V
             let app = payload.get("app").and_then(|v| v.as_str());
             screen_time::tile_payload(app)
         }
-        "screen_time_set_sites" => serde_json::json!({
-            "ok": false,
-            "supported": false,
-            "message": "per-site tracking is not available; only foreground apps are measured"
-        }),
+        "screen_time_set_sites" => {
+            let on = payload.get("on").and_then(|v| v.as_bool()).unwrap_or(false);
+            screen_time::set_sites(on);
+            serde_json::json!({ "ok": true, "on": on })
+        }
         "focus_stretches" => journal::focus_stretches(payload),
-        "signals_events" | "signals_sync" => serde_json::json!([]),
+        "signals_events" => crate::signals::events(payload),
+        "signals_sync" => crate::signals::sync(payload),
         "focus_log" => journal::focus_log(payload),
-        "signals_add" | "signals_claim" => serde_json::Value::Null,
+        "signals_add" => crate::signals::add(payload),
+        "signals_claim" => crate::signals::claim(payload),
         "focus_summary" => journal::focus_summary(payload),
         "history_append" => journal::history_append(payload),
         "history_series" => journal::history_series(payload),
@@ -1854,22 +2183,29 @@ pub fn dispatch_command(cmd: &str, payload: &serde_json::Value) -> serde_json::V
             let tickers = crypto::get_crypto_tickers(&symbols);
             serde_json::to_value(tickers).unwrap_or(serde_json::json!([]))
         }
-        "service_status" | "stocks_snapshot" | "revenue_status" | "revenue_snapshot"
-        | "calendar_feeds" | "social_accounts" => serde_json::json!([]),
+        "service_status" | "revenue_status" | "revenue_snapshot" | "calendar_feeds"
+        | "social_accounts" => serde_json::json!([]),
 
         // Read-only: the icons Explorer is currently showing, each with its
         // tooltip, owning app and a PNG copy of the icon. Clicks are not
         // forwarded to Explorer in this build.
-        "tray_icons" => serde_json::to_value(tray_bar::list_icons())
-            .unwrap_or_else(|_| serde_json::json!([])),
+        "tray_icons" => {
+            serde_json::to_value(tray_bar::list_icons()).unwrap_or_else(|_| serde_json::json!([]))
+        }
 
-        "service_connect" | "service_disconnect" | "service_snapshot"
-        | "stocks_connect" | "stocks_disconnect" | "stocks_set_watchlist" | "stocks_set_primary"
-        | "revenue_connect" | "revenue_disconnect"
-        | "social_connect_youtube" | "social_connect_tiktok" | "social_connect_instagram" | "social_disconnect"
-        | "calendar_feed_add" | "calendar_feed_remove" | "calendar_sync"
-        | "open_project_menu"
-        => serde_json::Value::Null,
+        "service_connect"
+        | "service_disconnect"
+        | "service_snapshot"
+        | "revenue_connect"
+        | "revenue_disconnect"
+        | "social_connect_youtube"
+        | "social_connect_tiktok"
+        | "social_connect_instagram"
+        | "social_disconnect"
+        | "calendar_feed_add"
+        | "calendar_feed_remove"
+        | "calendar_sync"
+        | "open_project_menu" => serde_json::Value::Null,
 
         "tray_icon_click" => serde_json::json!({
             "ok": false,
@@ -1899,17 +2235,55 @@ pub fn dispatch_command(cmd: &str, payload: &serde_json::Value) -> serde_json::V
             serde_json::json!({ "ok": ok })
         }
 
-        "stocks_status" | "claude_fetch_usage" => {
+        "stocks_status" => stocks::status(),
+        "stocks_connect" => match stocks_connect_command(payload) {
+            Ok(value) => value,
+            Err(message) => serde_json::json!({
+                "connected": false,
+                "error": message
+            }),
+        },
+        "stocks_disconnect" => stocks::disconnect(),
+        "stocks_set_watchlist" => {
+            let symbols: Vec<String> = payload
+                .get("symbols")
+                .and_then(|v| v.as_array())
+                .map(|values| {
+                    values
+                        .iter()
+                        .filter_map(|value| value.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            stocks::set_watchlist(&symbols)
+        }
+        "stocks_set_primary" => {
+            let symbol = payload.get("symbol").and_then(|v| v.as_str()).unwrap_or("");
+            stocks::set_primary(symbol)
+        }
+        "stocks_snapshot" => {
+            let force = payload
+                .get("force")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            stocks::snapshot(force)
+        }
+        "claude_fetch_usage" => {
             serde_json::json!({
                 "connected": false,
-                "fiveHour": { "resetsAt": null }
+                "fiveHour": { "utilization": 0.0, "resetsAt": null },
+                "sevenDay": { "utilization": 0.0, "resetsAt": null },
+                "message": "Anthropic does not expose account usage through a public API key endpoint"
             })
         }
 
         // --- LeetCode Widget ---
         "leetcode_get_username" => leetcode::leetcode_get_username(),
         "leetcode_set_username" => {
-            let user = payload.get("username").and_then(|v| v.as_str()).unwrap_or("");
+            let user = payload
+                .get("username")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             leetcode::leetcode_set_username(user)
         }
         "leetcode_fetch_stats" => leetcode::leetcode_fetch_stats(),
@@ -1917,7 +2291,10 @@ pub fn dispatch_command(cmd: &str, payload: &serde_json::Value) -> serde_json::V
         // --- Unsplash Wallpaper Widget ---
         "unsplash_get_access_key" => unsplash::unsplash_get_access_key(),
         "unsplash_set_access_key" => {
-            let key = payload.get("accessKey").and_then(|v| v.as_str()).unwrap_or("");
+            let key = payload
+                .get("accessKey")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             unsplash::unsplash_set_access_key(key)
         }
         "unsplash_get_auto" => unsplash::unsplash_get_auto(),
@@ -1927,20 +2304,41 @@ pub fn dispatch_command(cmd: &str, payload: &serde_json::Value) -> serde_json::V
             unsplash::unsplash_set_auto(every, theme)
         }
         "unsplash_search" => {
-            let key = payload.get("accessKey").and_then(|v| v.as_str()).unwrap_or("");
-            let cat = payload.get("category").and_then(|v| v.as_str()).unwrap_or("New");
+            let key = payload
+                .get("accessKey")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let cat = payload
+                .get("category")
+                .and_then(|v| v.as_str())
+                .unwrap_or("New");
             let page = payload.get("page").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
             unsplash::unsplash_search(key, cat, page)
         }
         "unsplash_prefetch_wallpaper" => {
-            let pid = payload.get("photoId").and_then(|v| v.as_str()).unwrap_or("");
-            let url = payload.get("fullUrl").and_then(|v| v.as_str()).unwrap_or("");
+            let pid = payload
+                .get("photoId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let url = payload
+                .get("fullUrl")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             unsplash::unsplash_prefetch_wallpaper(pid, url)
         }
         "unsplash_set_wallpaper" => {
-            let key = payload.get("accessKey").and_then(|v| v.as_str()).unwrap_or("");
-            let pid = payload.get("photoId").and_then(|v| v.as_str()).unwrap_or("");
-            let url = payload.get("fullUrl").and_then(|v| v.as_str()).unwrap_or("");
+            let key = payload
+                .get("accessKey")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let pid = payload
+                .get("photoId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let url = payload
+                .get("fullUrl")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             unsplash::unsplash_set_wallpaper(key, pid, url)
         }
         "get_current_wallpaper" => {
@@ -1950,17 +2348,29 @@ pub fn dispatch_command(cmd: &str, payload: &serde_json::Value) -> serde_json::V
 
         // --- Safe AI Usage Widget ---
         "ai_usage_connect" => {
-            let prov = payload.get("provider").and_then(|v| v.as_str()).unwrap_or("");
+            let prov = payload
+                .get("provider")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             let key = payload.get("key").and_then(|v| v.as_str()).unwrap_or("");
             ai_usage::ai_usage_connect(prov, key)
         }
         "ai_usage_disconnect" => {
-            let prov = payload.get("provider").and_then(|v| v.as_str()).unwrap_or("");
+            let prov = payload
+                .get("provider")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             ai_usage::ai_usage_disconnect(prov)
         }
         "ai_usage" => {
-            let prov = payload.get("provider").and_then(|v| v.as_str()).unwrap_or("");
-            let force = payload.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+            let prov = payload
+                .get("provider")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let force = payload
+                .get("force")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             ai_usage::ai_usage(prov, force)
         }
 
@@ -1975,12 +2385,21 @@ pub fn dispatch_command(cmd: &str, payload: &serde_json::Value) -> serde_json::V
             }
         }
         "github_device_start" => {
-            let client_id = payload.get("clientId").and_then(|v| v.as_str()).unwrap_or("");
+            let client_id = payload
+                .get("clientId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             github::github_device_start(client_id)
         }
         "github_device_poll" => {
-            let client_id = payload.get("clientId").and_then(|v| v.as_str()).unwrap_or("");
-            let device_code = payload.get("deviceCode").and_then(|v| v.as_str()).unwrap_or("");
+            let client_id = payload
+                .get("clientId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let device_code = payload
+                .get("deviceCode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             github::github_device_poll(client_id, device_code)
         }
         "github_fetch_contributions" => github::github_fetch_contributions(),
@@ -2020,9 +2439,12 @@ pub fn dispatch_command(cmd: &str, payload: &serde_json::Value) -> serde_json::V
         }
 
         // --- Mail, Search Console & Social ---
-        "claude_get_session" | "claude_local_usage" => serde_json::Value::Null,
+        "claude_get_session" => serde_json::json!(false),
+        "claude_local_usage" => claude_local::local_usage(),
         "whatsapp_state" => whatsapp::state(),
-        "gmail_get_session" | "gmail_sign_out" | "gmail_cancel_sign_in" | "gmail_set_config" => serde_json::Value::Null,
+        "gmail_get_session" | "gmail_sign_out" | "gmail_cancel_sign_in" | "gmail_set_config" => {
+            serde_json::Value::Null
+        }
         "gmail_get_config" => serde_json::json!({ "clientId": "", "clientSecret": "" }),
         "gmail_sign_in" => serde_json::json!({ "url": "https://accounts.google.com" }),
         "gmail_get_unread" => serde_json::json!(0),
@@ -2042,14 +2464,18 @@ pub fn dispatch_command(cmd: &str, payload: &serde_json::Value) -> serde_json::V
         "outlook_get_unread" => serde_json::json!(0),
         "outlook_list" => serde_json::json!([]),
 
-        "search_console_status" => serde_json::json!({ "connected": false, "site": serde_json::Value::Null }),
+        "search_console_status" => {
+            serde_json::json!({ "connected": false, "site": serde_json::Value::Null })
+        }
         "search_console_sign_in"
         | "search_console_cancel_sign_in"
         | "search_console_sign_out"
         | "search_console_set_config"
         | "search_console_set_site" => serde_json::Value::Null,
         "search_console_sites" => serde_json::json!([]),
-        "search_console_stats" => serde_json::json!({ "clicks": 0, "impressions": 0, "ctr": 0.0, "position": 0.0 }),
+        "search_console_stats" => {
+            serde_json::json!({ "clicks": 0, "impressions": 0, "ctr": 0.0, "position": 0.0 })
+        }
         "search_console_inspect" => serde_json::json!({}),
 
         "x_get_session" | "x_sign_in" | "x_sign_out" => serde_json::Value::Null,
@@ -2062,7 +2488,7 @@ pub fn dispatch_command(cmd: &str, payload: &serde_json::Value) -> serde_json::V
                 "tweets": serde_json::Value::Null,
                 "message": "X integration is not implemented in this build"
             })
-        },
+        }
 
         "feedback_report" => {
             serde_json::json!({
@@ -2071,12 +2497,22 @@ pub fn dispatch_command(cmd: &str, payload: &serde_json::Value) -> serde_json::V
         }
         "ocr_copy_text" => serde_json::json!(""),
         "get_exchange_rate" => {
-            let base = payload.get("base").and_then(|v| v.as_str()).unwrap_or("USD");
-            let target = payload.get("target").and_then(|v| v.as_str()).unwrap_or("EUR");
+            let base = payload
+                .get("base")
+                .and_then(|v| v.as_str())
+                .unwrap_or("USD");
+            let target = payload
+                .get("target")
+                .and_then(|v| v.as_str())
+                .unwrap_or("EUR");
             forex::get_exchange_rate(base, target)
         }
         "open_capture_overlay" => {
-            let mode = payload.get("mode").and_then(|v| v.as_str()).unwrap_or("region").to_string();
+            let mode = payload
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("region")
+                .to_string();
             if let Ok(mut m) = CAPTURE_MODE_STATE.lock() {
                 *m = Some(mode.clone());
             }
@@ -2101,10 +2537,26 @@ pub fn dispatch_command(cmd: &str, payload: &serde_json::Value) -> serde_json::V
             }
         }
         "capture_region" => {
-            let x = payload.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0).round() as i32;
-            let y = payload.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0).round() as i32;
-            let w = payload.get("width").and_then(|v| v.as_f64()).unwrap_or(100.0).round() as i32;
-            let h = payload.get("height").and_then(|v| v.as_f64()).unwrap_or(100.0).round() as i32;
+            let x = payload
+                .get("x")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0)
+                .round() as i32;
+            let y = payload
+                .get("y")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0)
+                .round() as i32;
+            let w = payload
+                .get("width")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(100.0)
+                .round() as i32;
+            let h = payload
+                .get("height")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(100.0)
+                .round() as i32;
             let cap = win32::capture_and_save_rect(x, y, w, h);
             if let Some((path, width, height)) = cap {
                 serde_json::json!({ "path": path, "width": width, "height": height })
@@ -2113,8 +2565,16 @@ pub fn dispatch_command(cmd: &str, payload: &serde_json::Value) -> serde_json::V
             }
         }
         "capture_window_at" => {
-            let x = payload.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0).round() as i32;
-            let y = payload.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0).round() as i32;
+            let x = payload
+                .get("x")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0)
+                .round() as i32;
+            let y = payload
+                .get("y")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0)
+                .round() as i32;
             if let Some(rect) = win32::get_window_rect_at(x, y) {
                 let cap = win32::capture_and_save_rect(rect.x, rect.y, rect.width, rect.height);
                 if let Some((path, width, height)) = cap {
@@ -2138,10 +2598,7 @@ pub fn dispatch_command(cmd: &str, payload: &serde_json::Value) -> serde_json::V
                     .unwrap_or(0.0)
                     .round() as i32
             };
-            let scale = payload
-                .get("scale")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(4.0) as u32;
+            let scale = payload.get("scale").and_then(|v| v.as_f64()).unwrap_or(4.0) as u32;
             serde_json::json!(win32::capture_backdrop_data_url(
                 num("x"),
                 num("y"),
@@ -2158,7 +2615,11 @@ pub fn dispatch_command(cmd: &str, payload: &serde_json::Value) -> serde_json::V
 
         // --- 12. Secondary command fallbacks ---
         _ => {
-            if cmd.ends_with("_list") || cmd.ends_with("_sites") || cmd.ends_with("_events") || cmd.ends_with("_feeds") {
+            if cmd.ends_with("_list")
+                || cmd.ends_with("_sites")
+                || cmd.ends_with("_events")
+                || cmd.ends_with("_feeds")
+            {
                 serde_json::json!([])
             } else if cmd.ends_with("_stats") {
                 serde_json::json!({})
@@ -2209,7 +2670,8 @@ pub fn detect_dock_action(req: &str) -> Option<(&'static str, f64, &'static str)
         Some(("sleep_pc", 0.98, "Putting PC to sleep."))
     } else if t.contains("open settings") || t.contains("configuracion") || t.contains("ajustes") {
         Some(("open_settings", 0.98, "Opening LumaBar settings."))
-    } else if t.contains("open widgets") || t.contains("add widget") || t.contains("widget picker") {
+    } else if t.contains("open widgets") || t.contains("add widget") || t.contains("widget picker")
+    {
         Some(("open_widgets", 0.98, "Opening widget picker."))
     } else if t.contains("wifi") {
         Some(("toggle_wifi", 0.98, "Toggling Wi-Fi connection."))
@@ -2249,7 +2711,10 @@ pub fn handle_dock_ask(payload: &serde_json::Value) -> serde_json::Value {
         .filter(|k| !k.trim().is_empty())
         .or_else(|| {
             let s = crate::settings::load_settings();
-            s.ai_keys.get("gemini").cloned().filter(|k| !k.trim().is_empty())
+            s.ai_keys
+                .get("gemini")
+                .cloned()
+                .filter(|k| !k.trim().is_empty())
         });
 
     if let Some(key) = gemini_key {
@@ -2263,7 +2728,11 @@ pub fn handle_dock_ask(payload: &serde_json::Value) -> serde_json::Value {
     offline_dock_ask(req, payload)
 }
 
-fn call_gemini_api(api_key: &str, req: &str, payload: &serde_json::Value) -> Option<serde_json::Value> {
+fn call_gemini_api(
+    api_key: &str,
+    req: &str,
+    payload: &serde_json::Value,
+) -> Option<serde_json::Value> {
     let url = format!(
         "https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key={}",
         api_key
@@ -2285,7 +2754,9 @@ fn call_gemini_api(api_key: &str, req: &str, payload: &serde_json::Value) -> Opt
         .ok()?;
     let resp = client.post(&url).json(&body).send().ok()?;
     let data: serde_json::Value = resp.json().ok()?;
-    let reply = data["candidates"][0]["content"]["parts"][0]["text"].as_str()?.to_string();
+    let reply = data["candidates"][0]["content"]["parts"][0]["text"]
+        .as_str()?
+        .to_string();
 
     Some(serde_json::json!({
         "reply": reply,
@@ -2373,7 +2844,8 @@ fn offline_dock_ask(req: &str, _payload: &serde_json::Value) -> serde_json::Valu
         || q_trimmed.contains("temp")
         || q_trimmed.contains("forecast")
     {
-        let reply = "Weather: 21°C, clear sky. Light breeze from SW. Pleasant day ahead.".to_string();
+        let reply =
+            "Weather: 21°C, clear sky. Light breeze from SW. Pleasant day ahead.".to_string();
         return serde_json::json!({
             "reply": reply,
             "answers": {
@@ -2512,12 +2984,27 @@ fn update_popover_state_from_payload(kind: &str, focus: bool, payload: &serde_js
         st.left = payload.get("left").and_then(|v| v.as_f64()).unwrap_or(0.0);
         st.top = payload.get("top").and_then(|v| v.as_f64());
         st.anchor = payload.get("anchor").and_then(|v| v.as_f64());
-        st.bar_base = payload.get("barBase").and_then(|v| v.as_f64()).unwrap_or(st.bar_base);
-        st.bar_at_top = payload.get("barAtTop").and_then(|v| v.as_bool()).unwrap_or(false);
-        st.width = payload.get("width").and_then(|v| v.as_f64()).unwrap_or(420.0);
-        st.height = payload.get("height").and_then(|v| v.as_f64()).unwrap_or(380.0);
+        st.bar_base = payload
+            .get("barBase")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(st.bar_base);
+        st.bar_at_top = payload
+            .get("barAtTop")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        st.width = payload
+            .get("width")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(420.0);
+        st.height = payload
+            .get("height")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(380.0);
         st.gap = payload.get("gap").and_then(|v| v.as_f64()).unwrap_or(8.0);
-        st.margin = payload.get("margin").and_then(|v| v.as_f64()).unwrap_or(14.0);
+        st.margin = payload
+            .get("margin")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(14.0);
         st.focus = focus;
     }
 }
@@ -2615,35 +3102,16 @@ pub fn compute_popover_physical_rect(
     (x, y, win_w.max(1), win_h.max(1))
 }
 
-
 /// `devicePixelRatio` reported by the popover webview. The window DPI and the
 /// webview DPI can differ (WebView2 applies its own zoom), and sizing with the
 /// wrong one eats the 14 px margin and clips the panel.
 static POPOVER_SCALE: Mutex<f64> = Mutex::new(0.0);
 
 fn apply_popover_geometry(app: &AppHandle, popover: &WebviewWindow) {
-    let state = POPOVER_STATE
-        .lock()
-        .map(|s| s.clone())
-        .unwrap_or_default();
+    let state = POPOVER_STATE.lock().map(|s| s.clone()).unwrap_or_default();
 
-    let (mon_x, mon_y, mon_w, mon_h, main_x, main_y, scale) = app
-        .get_webview_window("main")
-        .and_then(|mw| {
-            let mon = mw.current_monitor().ok().flatten()?;
-            let scale = mw.scale_factor().ok().unwrap_or_else(|| mon.scale_factor());
-            let pos = mw.outer_position().ok()?;
-            Some((
-                mon.position().x,
-                mon.position().y,
-                mon.size().width as i32,
-                mon.size().height as i32,
-                pos.x,
-                pos.y,
-                scale,
-            ))
-        })
-        .unwrap_or((0, 0, 1920, 1080, 0, 985, 1.0));
+    let (main_x, main_y, scale, (mon_x, mon_y, mon_w, mon_h)) =
+        satellite::anchor(app).unwrap_or((0, 985, 1.0, (0, 0, 1920, 1080)));
 
     // `scale_factor()` reports the monitor DPI, but the webview renders at its
     // own effective DPI. Sizing with the wrong one eats the popover margins and
@@ -2669,10 +3137,11 @@ fn apply_popover_geometry(app: &AppHandle, popover: &WebviewWindow) {
     }
     if !placed {
         let _ = popover.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(
-            w as u32,
-            h as u32,
+            w as u32, h as u32,
         )));
-        let _ = popover.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(x, y)));
+        let _ = popover.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
+            x, y,
+        )));
     }
 }
 
@@ -2691,7 +3160,11 @@ pub fn compute_appmenu_physical_rect(
     const MENU_WIDTH: f64 = 280.0;
     const MENU_MARGIN: f64 = 14.0;
     let (mon_x, mon_y, mon_w, mon_h) = mon_bounds;
-    let extra_side = if side_width > 0.0 { side_width.max(180.0) } else { 0.0 };
+    let extra_side = if side_width > 0.0 {
+        side_width.max(180.0)
+    } else {
+        0.0
+    };
     let win_w = ((MENU_WIDTH + extra_side + MENU_MARGIN * 2.0) * scale).round() as i32;
     let win_h = ((part_height + MENU_MARGIN * 2.0 + 4.0) * scale).round() as i32;
     let m = (MENU_MARGIN * scale).round() as i32;
@@ -2737,12 +3210,28 @@ pub fn compute_appmenu_physical_rect(
     (win_x, win_y, win_w.max(1), win_h.max(1), submenu_left)
 }
 
+fn payload_paths(payload: &serde_json::Value) -> Vec<String> {
+    let mut paths: Vec<String> = payload
+        .get("paths")
+        .and_then(|value| value.as_array())
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(|value| value.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    if paths.is_empty() {
+        if let Some(path) = payload.get("path").and_then(|value| value.as_str()) {
+            paths.push(path.to_string());
+        }
+    }
+    paths
+}
+
 /// 1.2.30 `file_thumbnail`: the shell icon as PNG bytes for the raw IPC reply.
 pub fn file_thumbnail_png(payload: &serde_json::Value) -> Vec<u8> {
-    let path = payload
-        .get("path")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let path = payload.get("path").and_then(|v| v.as_str()).unwrap_or("");
     if path.is_empty() {
         return Vec::new();
     }
@@ -2789,6 +3278,33 @@ mod tests {
         // invent.
         assert!(res["licenseKey"].is_null());
         assert!(res["email"].is_null());
+    }
+
+    #[test]
+    fn test_stocks_connect_rejects_an_empty_key() {
+        let error = stocks_connect_command(&serde_json::json!({
+            "apiKey": "   ",
+            "symbols": ["AAPL"]
+        }))
+        .expect_err("an empty Finnhub key must not resolve as connected");
+        assert!(error.contains("API key"));
+    }
+
+    #[test]
+    fn test_ai_and_stocks_commands_are_wired() {
+        let stocks = dispatch_command("stocks_status", &serde_json::Value::Null);
+        assert!(stocks.is_object());
+        assert!(stocks.get("connected").is_some());
+        assert!(stocks.get("maxWatchlist").is_some());
+        assert!(dispatch_command("stocks_snapshot", &serde_json::Value::Null).is_array());
+
+        // The Claude widget first asks whether a first-party session exists.
+        // This build has no Anthropic OAuth session, so the explicit answer is
+        // `false` (not null); local Claude Code usage is a separate command.
+        assert_eq!(
+            dispatch_command("claude_get_session", &serde_json::Value::Null),
+            serde_json::json!(false)
+        );
     }
 
     #[test]
@@ -2858,7 +3374,10 @@ mod tests {
         assert!(speed["downBytesPerSec"].is_number());
         assert!(speed["upBytesPerSec"].is_number());
 
-        let forex = dispatch_command("get_exchange_rate", &serde_json::json!({ "base": "USD", "target": "EUR" }));
+        let forex = dispatch_command(
+            "get_exchange_rate",
+            &serde_json::json!({ "base": "USD", "target": "EUR" }),
+        );
         assert_eq!(forex["base"], "USD");
         assert_eq!(forex["target"], "EUR");
         // A live rate, or an explicit error instead of a hardcoded table.
@@ -2902,12 +3421,18 @@ mod tests {
         assert!(!places_arr.is_empty());
         assert_eq!(places_arr[0]["name"], "Madrid");
 
-        let weather = dispatch_command("get_weather", &serde_json::json!({ "latitude": 40.4168, "longitude": -3.7038 }));
+        let weather = dispatch_command(
+            "get_weather",
+            &serde_json::json!({ "latitude": 40.4168, "longitude": -3.7038 }),
+        );
         assert!(weather["temperature"].is_number());
         assert!(weather["condition"].is_string());
         assert!(weather["tempC"].is_number());
 
-        let forecast = dispatch_command("get_weather_forecast", &serde_json::json!({ "latitude": 40.4168, "longitude": -3.7038 }));
+        let forecast = dispatch_command(
+            "get_weather_forecast",
+            &serde_json::json!({ "latitude": 40.4168, "longitude": -3.7038 }),
+        );
         assert!(forecast["days"].is_array());
         assert!(forecast["hourly"].is_array());
     }
@@ -2915,35 +3440,68 @@ mod tests {
     #[test]
     fn test_dump_live_integrations() {
         let stats = dispatch_command("get_system_stats", &serde_json::Value::Null);
-        println!("\n[LIVE SYSTEM STATS]: {}", serde_json::to_string_pretty(&stats).unwrap());
+        println!(
+            "\n[LIVE SYSTEM STATS]: {}",
+            serde_json::to_string_pretty(&stats).unwrap()
+        );
 
         let storage = dispatch_command("get_storage_info", &serde_json::Value::Null);
-        println!("\n[LIVE STORAGE INFO]: {}", serde_json::to_string_pretty(&storage).unwrap());
+        println!(
+            "\n[LIVE STORAGE INFO]: {}",
+            serde_json::to_string_pretty(&storage).unwrap()
+        );
 
         let battery = dispatch_command("get_battery_status", &serde_json::Value::Null);
-        println!("\n[LIVE BATTERY STATUS]: {}", serde_json::to_string_pretty(&battery).unwrap());
+        println!(
+            "\n[LIVE BATTERY STATUS]: {}",
+            serde_json::to_string_pretty(&battery).unwrap()
+        );
 
         let loc = dispatch_command("locate_by_ip", &serde_json::Value::Null);
-        println!("\n[LIVE IP GEOLOCATION]: {}", serde_json::to_string_pretty(&loc).unwrap());
+        println!(
+            "\n[LIVE IP GEOLOCATION]: {}",
+            serde_json::to_string_pretty(&loc).unwrap()
+        );
 
-        let weather = dispatch_command("get_weather", &serde_json::json!({
-            "latitude": loc["latitude"],
-            "longitude": loc["longitude"]
-        }));
-        println!("\n[LIVE WEATHER]: {}", serde_json::to_string_pretty(&weather).unwrap());
+        let weather = dispatch_command(
+            "get_weather",
+            &serde_json::json!({
+                "latitude": loc["latitude"],
+                "longitude": loc["longitude"]
+            }),
+        );
+        println!(
+            "\n[LIVE WEATHER]: {}",
+            serde_json::to_string_pretty(&weather).unwrap()
+        );
 
-        let crypto = dispatch_command("crypto_tickers", &serde_json::json!({
-            "symbols": ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
-        }));
-        println!("\n[LIVE CRYPTO]: {}", serde_json::to_string_pretty(&crypto).unwrap());
+        let crypto = dispatch_command(
+            "crypto_tickers",
+            &serde_json::json!({
+                "symbols": ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
+            }),
+        );
+        println!(
+            "\n[LIVE CRYPTO]: {}",
+            serde_json::to_string_pretty(&crypto).unwrap()
+        );
 
-        let top_procs = dispatch_command("top_processes", &serde_json::json!({ "by": "cpu", "limit": 3 }));
-        println!("\n[LIVE TOP PROCESSES]: {}", serde_json::to_string_pretty(&top_procs).unwrap());
+        let top_procs = dispatch_command(
+            "top_processes",
+            &serde_json::json!({ "by": "cpu", "limit": 3 }),
+        );
+        println!(
+            "\n[LIVE TOP PROCESSES]: {}",
+            serde_json::to_string_pretty(&top_procs).unwrap()
+        );
     }
 
     #[test]
     fn test_crypto_tickers_command() {
-        let res = dispatch_command("crypto_tickers", &serde_json::json!({ "symbols": ["BTCUSDT"] }));
+        let res = dispatch_command(
+            "crypto_tickers",
+            &serde_json::json!({ "symbols": ["BTCUSDT"] }),
+        );
         assert!(res.is_array());
         let arr = res.as_array().unwrap();
         assert!(!arr.is_empty());
@@ -2954,7 +3512,10 @@ mod tests {
 
     #[test]
     fn test_top_processes_and_cpu_app() {
-        let procs = dispatch_command("top_processes", &serde_json::json!({ "by": "cpu", "limit": 3 }));
+        let procs = dispatch_command(
+            "top_processes",
+            &serde_json::json!({ "by": "cpu", "limit": 3 }),
+        );
         assert!(procs.is_array());
         let arr = procs.as_array().unwrap();
         assert!(!arr.is_empty());
@@ -3074,7 +3635,8 @@ mod tests {
         let zero_hwnd = dispatch_command("close_window", &serde_json::json!({ "hwnd": 0 }));
         assert!(zero_hwnd.is_null());
 
-        let max_hwnd = dispatch_command("minimize_window", &serde_json::json!({ "hwnd": i64::MAX }));
+        let max_hwnd =
+            dispatch_command("minimize_window", &serde_json::json!({ "hwnd": i64::MAX }));
         assert!(max_hwnd.is_null());
 
         // Malformed payloads (expecting object but got null, array, string, number)
@@ -3088,13 +3650,22 @@ mod tests {
         assert!(num_payload.is_object());
 
         // Case insensitivity of known folders
-        let lower_res = dispatch_command("open_known_folder", &serde_json::json!({ "folder": "downloads" }));
+        let lower_res = dispatch_command(
+            "open_known_folder",
+            &serde_json::json!({ "folder": "downloads" }),
+        );
         assert!(lower_res.is_null());
 
-        let upper_res = dispatch_command("open_known_folder", &serde_json::json!({ "folder": "DOCUMENTS" }));
+        let upper_res = dispatch_command(
+            "open_known_folder",
+            &serde_json::json!({ "folder": "DOCUMENTS" }),
+        );
         assert!(upper_res.is_null());
 
-        let unknown_folder = dispatch_command("open_known_folder", &serde_json::json!({ "folder": "nonexistent_folder_abc" }));
+        let unknown_folder = dispatch_command(
+            "open_known_folder",
+            &serde_json::json!({ "folder": "nonexistent_folder_abc" }),
+        );
         assert!(unknown_folder.is_null());
     }
 
@@ -3142,12 +3713,18 @@ mod tests {
         assert_eq!(sound["available"], true);
         assert!(sound["enabled"].is_boolean());
         assert!(sound["tone"].is_string());
-        assert_eq!(sound["tones"].as_array().unwrap().len(), media::ALERT_TONES.len());
+        assert_eq!(
+            sound["tones"].as_array().unwrap().len(),
+            media::ALERT_TONES.len()
+        );
     }
 
     #[test]
     fn test_leetcode_commands() {
-        let set_res = dispatch_command("leetcode_set_username", &serde_json::json!({ "username": "lumatester" }));
+        let set_res = dispatch_command(
+            "leetcode_set_username",
+            &serde_json::json!({ "username": "lumatester" }),
+        );
         assert!(set_res.is_null());
 
         let get_res = dispatch_command("leetcode_get_username", &serde_json::Value::Null);
@@ -3156,7 +3733,11 @@ mod tests {
         // Real data or an explicit failure; never the old invented profile.
         let stats = dispatch_command("leetcode_fetch_stats", &serde_json::Value::Null);
         let status = stats["status"].as_str().unwrap();
-        assert!(status == "ok" || status == "error", "unexpected status {}", status);
+        assert!(
+            status == "ok" || status == "error",
+            "unexpected status {}",
+            status
+        );
         if status == "ok" {
             assert!(stats["weeks"].is_array());
         } else {
@@ -3164,69 +3745,100 @@ mod tests {
             assert!(stats["message"].is_string());
         }
 
-        dispatch_command("leetcode_set_username", &serde_json::json!({ "username": "" }));
+        dispatch_command(
+            "leetcode_set_username",
+            &serde_json::json!({ "username": "" }),
+        );
     }
 
     #[test]
     fn test_unsplash_commands() {
-        let set_key = dispatch_command("unsplash_set_access_key", &serde_json::json!({ "accessKey": "demo_unsplash_key" }));
+        let set_key = dispatch_command(
+            "unsplash_set_access_key",
+            &serde_json::json!({ "accessKey": "demo_unsplash_key" }),
+        );
         assert!(set_key.is_null());
 
         let get_key = dispatch_command("unsplash_get_access_key", &serde_json::Value::Null);
         assert_eq!(get_key, "demo_unsplash_key");
 
-        let auto = dispatch_command("unsplash_set_auto", &serde_json::json!({ "every": "2h", "theme": "Dark" }));
+        let auto = dispatch_command(
+            "unsplash_set_auto",
+            &serde_json::json!({ "every": "2h", "theme": "Dark" }),
+        );
         assert_eq!(auto["every"], "2h");
         assert_eq!(auto["theme"], "Dark");
 
         // Without a key there are no photos: an empty result plus an error.
-        let search = dispatch_command("unsplash_search", &serde_json::json!({
-            "accessKey": "",
-            "category": "Landscape",
-            "page": 1
-        }));
+        let search = dispatch_command(
+            "unsplash_search",
+            &serde_json::json!({
+                "accessKey": "",
+                "category": "Landscape",
+                "page": 1
+            }),
+        );
         assert_eq!(search["photos"].as_array().unwrap().len(), 0);
         assert!(search["error"].is_string());
 
         let wp = dispatch_command("get_current_wallpaper", &serde_json::Value::Null);
         assert!(wp.is_null() || wp.is_string());
 
-        let set_wp = dispatch_command("unsplash_set_wallpaper", &serde_json::json!({
-            "accessKey": "",
-            "photoId": "demo-photo",
-            "fullUrl": ""
-        }));
+        let set_wp = dispatch_command(
+            "unsplash_set_wallpaper",
+            &serde_json::json!({
+                "accessKey": "",
+                "photoId": "demo-photo",
+                "fullUrl": ""
+            }),
+        );
         assert!(set_wp.is_null());
     }
 
     #[test]
     fn test_ai_usage_commands() {
-        let disc = dispatch_command("ai_usage_disconnect", &serde_json::json!({ "provider": "deepseek" }));
+        let disc = dispatch_command(
+            "ai_usage_disconnect",
+            &serde_json::json!({ "provider": "deepseek" }),
+        );
         assert_eq!(disc["status"], "disconnected");
 
-        let usage_disc = dispatch_command("ai_usage", &serde_json::json!({ "provider": "deepseek" }));
+        let usage_disc =
+            dispatch_command("ai_usage", &serde_json::json!({ "provider": "deepseek" }));
         assert_eq!(usage_disc["status"], "disconnected");
 
         // An invalid key must never produce invented token counts.
-        let conn = dispatch_command("ai_usage_connect", &serde_json::json!({
-            "provider": "deepseek",
-            "key": "sk-invalid-unit-test-key"
-        }));
+        let conn = dispatch_command(
+            "ai_usage_connect",
+            &serde_json::json!({
+                "provider": "deepseek",
+                "key": "sk-invalid-unit-test-key"
+            }),
+        );
         assert!(conn["status"].is_string());
         assert!(conn["rows"].is_array());
         assert!(conn["dailyTokens"].is_null() || conn["dailyTokens"].is_u64());
         assert!(conn["monthlyTokens"].is_null() || conn["monthlyTokens"].is_u64());
 
-        let unsupported = dispatch_command("ai_usage_connect", &serde_json::json!({
-            "provider": "gemini",
-            "key": "unit-test-key"
-        }));
+        let unsupported = dispatch_command(
+            "ai_usage_connect",
+            &serde_json::json!({
+                "provider": "gemini",
+                "key": "unit-test-key"
+            }),
+        );
         assert_eq!(unsupported["status"], "ok");
         assert_eq!(unsupported["rows"].as_array().unwrap().len(), 0);
         assert!(unsupported["message"].is_string());
 
-        dispatch_command("ai_usage_disconnect", &serde_json::json!({ "provider": "deepseek" }));
-        dispatch_command("ai_usage_disconnect", &serde_json::json!({ "provider": "gemini" }));
+        dispatch_command(
+            "ai_usage_disconnect",
+            &serde_json::json!({ "provider": "deepseek" }),
+        );
+        dispatch_command(
+            "ai_usage_disconnect",
+            &serde_json::json!({ "provider": "gemini" }),
+        );
     }
 
     #[test]
@@ -3238,7 +3850,10 @@ mod tests {
         assert!(session.is_null());
 
         // An invalid token must be rejected, never turned into a fake login.
-        let sign_in = dispatch_command("github_pat_sign_in", &serde_json::json!({ "token": "ghp_invalid_unit_test" }));
+        let sign_in = dispatch_command(
+            "github_pat_sign_in",
+            &serde_json::json!({ "token": "ghp_invalid_unit_test" }),
+        );
         assert!(
             sign_in["error"].is_string() || sign_in["login"].is_string(),
             "unexpected sign-in response: {}",
@@ -3254,23 +3869,35 @@ mod tests {
         assert_eq!(contribs["status"], "not_configured");
         assert_eq!(contribs["weeks"].as_array().unwrap().len(), 0);
 
-        let dev_start = dispatch_command("github_device_start", &serde_json::json!({ "clientId": "test_client_id" }));
+        let dev_start = dispatch_command(
+            "github_device_start",
+            &serde_json::json!({ "clientId": "test_client_id" }),
+        );
         assert!(dev_start["deviceCode"].is_string() || dev_start["status"] == "error");
 
-        let dev_poll = dispatch_command("github_device_poll", &serde_json::json!({
-            "clientId": "test_client_id",
-            "deviceCode": ""
-        }));
+        let dev_poll = dispatch_command(
+            "github_device_poll",
+            &serde_json::json!({
+                "clientId": "test_client_id",
+                "deviceCode": ""
+            }),
+        );
         assert_eq!(dev_poll["status"], "failed");
     }
 
     #[test]
     fn test_theme_and_brightness_persistence() {
-        dispatch_command("set_theme_is_light", &serde_json::json!({ "isLight": true }));
+        dispatch_command(
+            "set_theme_is_light",
+            &serde_json::json!({ "isLight": true }),
+        );
         let is_light = dispatch_command("get_theme_is_light", &serde_json::Value::Null);
         assert_eq!(is_light, true);
 
-        dispatch_command("set_theme_is_light", &serde_json::json!({ "isLight": false }));
+        dispatch_command(
+            "set_theme_is_light",
+            &serde_json::json!({ "isLight": false }),
+        );
         let is_dark = dispatch_command("get_theme_is_light", &serde_json::Value::Null);
         assert_eq!(is_dark, false);
 
@@ -3310,7 +3937,10 @@ mod tests {
 
         // No saved profile and no password: the UI opens its password sheet
         // when it receives this exact string.
-        let conn = dispatch_command("wifi_connect", &serde_json::json!({ "id": "definitely-not-saved-unit-test" }));
+        let conn = dispatch_command(
+            "wifi_connect",
+            &serde_json::json!({ "id": "definitely-not-saved-unit-test" }),
+        );
         assert_eq!(conn, "needs_password");
 
         // An SSID that cannot be passed safely to netsh is refused instead.
@@ -3323,10 +3953,13 @@ mod tests {
         let bt = dispatch_command("bluetooth_devices", &serde_json::Value::Null);
         assert!(bt.is_array());
 
-        let bt_set = dispatch_command("bluetooth_set_connected", &serde_json::json!({
-            "address": "00:00:00:00:00:00",
-            "connected": true
-        }));
+        let bt_set = dispatch_command(
+            "bluetooth_set_connected",
+            &serde_json::json!({
+                "address": "00:00:00:00:00:00",
+                "connected": true
+            }),
+        );
         assert_eq!(bt_set["ok"], false);
         assert_eq!(bt_set["supported"], false);
 
@@ -3343,41 +3976,77 @@ mod tests {
 
     #[test]
     fn test_autohide_and_lift_commands() {
-        let set_auto = dispatch_command("dock_set_autohide", &serde_json::json!({ "enabled": true }));
+        let set_auto =
+            dispatch_command("dock_set_autohide", &serde_json::json!({ "enabled": true }));
         assert!(set_auto.is_null());
-        assert_eq!(win32::DOCK_AUTOHIDE.load(std::sync::atomic::Ordering::SeqCst), true);
+        assert_eq!(
+            win32::DOCK_AUTOHIDE.load(std::sync::atomic::Ordering::SeqCst),
+            true
+        );
 
         let set_smart = dispatch_command("dock_set_smart_hide", &serde_json::json!({ "on": true }));
         assert!(set_smart.is_null());
-        assert_eq!(win32::DOCK_SMART_HIDE.load(std::sync::atomic::Ordering::SeqCst), true);
+        assert_eq!(
+            win32::DOCK_SMART_HIDE.load(std::sync::atomic::Ordering::SeqCst),
+            true
+        );
 
-        let set_lift = dispatch_command("dock_set_lift", &serde_json::json!({ "lift": 12.0, "live": true }));
+        let set_lift = dispatch_command(
+            "dock_set_lift",
+            &serde_json::json!({ "lift": 12.0, "live": true }),
+        );
         assert!(set_lift.is_null());
-        assert_eq!(win32::DOCK_LIFT.load(std::sync::atomic::Ordering::SeqCst), 12);
+        assert_eq!(
+            win32::DOCK_LIFT.load(std::sync::atomic::Ordering::SeqCst),
+            12
+        );
 
-        let hide_dock = dispatch_command("dock_autohide_hidden", &serde_json::json!({ "hidden": true }));
+        let hide_dock = dispatch_command(
+            "dock_autohide_hidden",
+            &serde_json::json!({ "hidden": true }),
+        );
         assert!(hide_dock.is_null());
-        assert_eq!(win32::DOCK_IS_HIDDEN.load(std::sync::atomic::Ordering::SeqCst), true);
+        assert_eq!(
+            win32::DOCK_IS_HIDDEN.load(std::sync::atomic::Ordering::SeqCst),
+            true
+        );
 
-        let pointer_enter = dispatch_command("dock_pointer", &serde_json::json!({ "event": "enter" }));
+        let pointer_enter =
+            dispatch_command("dock_pointer", &serde_json::json!({ "event": "enter" }));
         assert!(pointer_enter.is_null());
-        assert_eq!(win32::DOCK_IS_HIDDEN.load(std::sync::atomic::Ordering::SeqCst), false);
+        assert_eq!(
+            win32::DOCK_IS_HIDDEN.load(std::sync::atomic::Ordering::SeqCst),
+            false
+        );
 
-        let pointer_leave = dispatch_command("dock_pointer", &serde_json::json!({ "event": "leave" }));
+        let pointer_leave =
+            dispatch_command("dock_pointer", &serde_json::json!({ "event": "leave" }));
         assert!(pointer_leave.is_null());
-        assert_eq!(win32::DOCK_IS_HIDDEN.load(std::sync::atomic::Ordering::SeqCst), true);
+        assert_eq!(
+            win32::DOCK_IS_HIDDEN.load(std::sync::atomic::Ordering::SeqCst),
+            true
+        );
 
         // Reset
-        let _ = dispatch_command("dock_set_autohide", &serde_json::json!({ "enabled": false }));
-        let _ = dispatch_command("dock_autohide_hidden", &serde_json::json!({ "hidden": false }));
+        let _ = dispatch_command(
+            "dock_set_autohide",
+            &serde_json::json!({ "enabled": false }),
+        );
+        let _ = dispatch_command(
+            "dock_autohide_hidden",
+            &serde_json::json!({ "hidden": false }),
+        );
     }
 
     #[test]
     fn test_dwm_thumbnails_and_preview_commands() {
-        let thumbs = dispatch_command("show_app_window_thumbnails", &serde_json::json!({
-            "hwnds": [12345, 67890],
-            "grid": { "x": 10.0, "y": 40.0, "width": 160.0, "height": 95.0, "gap": 8.0 }
-        }));
+        let thumbs = dispatch_command(
+            "show_app_window_thumbnails",
+            &serde_json::json!({
+                "hwnds": [12345, 67890],
+                "grid": { "x": 10.0, "y": 40.0, "width": 160.0, "height": 95.0, "gap": 8.0 }
+            }),
+        );
         assert!(thumbs.is_array());
         let arr = thumbs.as_array().unwrap();
         assert_eq!(arr.len(), 2);
@@ -3390,36 +4059,49 @@ mod tests {
         let hide = dispatch_command("hide_app_window_thumbnails", &serde_json::Value::Null);
         assert!(hide.is_null());
 
-        let preview_resize = dispatch_command("resize_app_windows_preview", &serde_json::json!({
-            "windowCount": 3,
-            "left": 150.0
-        }));
+        let preview_resize = dispatch_command(
+            "resize_app_windows_preview",
+            &serde_json::json!({
+                "windowCount": 3,
+                "left": 150.0
+            }),
+        );
         assert!(preview_resize["width"].is_number());
         assert_eq!(preview_resize["height"], 172.0);
 
-        let win_rect = dispatch_command("window_rect_at", &serde_json::json!({ "x": 100.0, "y": 100.0 }));
+        let win_rect = dispatch_command(
+            "window_rect_at",
+            &serde_json::json!({ "x": 100.0, "y": 100.0 }),
+        );
         // Should return rect or null without error
         assert!(win_rect.is_object() || win_rect.is_null());
     }
 
     #[test]
     fn test_drag_ghost_and_hover_label() {
-        let ghost_show = dispatch_command("drag_ghost_show", &serde_json::json!({
-            "normal": "data:image/png;base64,sampleNormal",
-            "remove": "data:image/png;base64,sampleRemove",
-            "hotX": 24,
-            "hotY": 24
-        }));
+        let ghost_show = dispatch_command(
+            "drag_ghost_show",
+            &serde_json::json!({
+                "normal": "data:image/png;base64,sampleNormal",
+                "remove": "data:image/png;base64,sampleRemove",
+                "hotX": 24,
+                "hotY": 24
+            }),
+        );
         assert!(ghost_show.is_null());
         {
             let g = DRAG_GHOST_STATE.lock().unwrap();
             assert_eq!(g.active, true);
             assert_eq!(g.hot_x, 24);
             assert_eq!(g.hot_y, 24);
-            assert_eq!(g.normal_img.as_deref(), Some("data:image/png;base64,sampleNormal"));
+            assert_eq!(
+                g.normal_img.as_deref(),
+                Some("data:image/png;base64,sampleNormal")
+            );
         }
 
-        let ghost_face = dispatch_command("drag_ghost_face", &serde_json::json!({ "remove": true }));
+        let ghost_face =
+            dispatch_command("drag_ghost_face", &serde_json::json!({ "remove": true }));
         assert!(ghost_face.is_null());
         assert_eq!(DRAG_GHOST_STATE.lock().unwrap().remove_face, true);
 
@@ -3428,12 +4110,18 @@ mod tests {
         assert_eq!(DRAG_GHOST_STATE.lock().unwrap().active, false);
         assert_eq!(DRAG_GHOST_STATE.lock().unwrap().poof, true);
 
-        let hover_show = dispatch_command("hover_label_show", &serde_json::json!({
-            "image": "sample_label.png",
-            "x": 200.0,
-            "y": 50.0
-        }));
-        assert_eq!(hover_label_screen_position(200.0, 50.0, (61, 909)), (261, 959));
+        let hover_show = dispatch_command(
+            "hover_label_show",
+            &serde_json::json!({
+                "image": "sample_label.png",
+                "x": 200.0,
+                "y": 50.0
+            }),
+        );
+        assert_eq!(
+            hover_label_screen_position(200.0, 50.0, (61, 909)),
+            (261, 959)
+        );
         assert!(hover_show.is_null());
         assert_eq!(HOVER_LABEL_STATE.lock().unwrap().visible, true);
 
@@ -3444,7 +4132,10 @@ mod tests {
 
     #[test]
     fn test_capture_overlay_and_screenshots() {
-        let open_cap = dispatch_command("open_capture_overlay", &serde_json::json!({ "mode": "snip" }));
+        let open_cap = dispatch_command(
+            "open_capture_overlay",
+            &serde_json::json!({ "mode": "snip" }),
+        );
         assert!(open_cap["status"] == "opened" || open_cap["status"] == "fallback");
         assert_eq!(open_cap["mode"], "snip");
 
@@ -3457,9 +4148,12 @@ mod tests {
         let mode_after = dispatch_command("capture_mode", &serde_json::Value::Null);
         assert!(mode_after.is_null());
 
-        let cap_reg = dispatch_command("capture_region", &serde_json::json!({
-            "x": 0.0, "y": 0.0, "width": 50.0, "height": 50.0
-        }));
+        let cap_reg = dispatch_command(
+            "capture_region",
+            &serde_json::json!({
+                "x": 0.0, "y": 0.0, "width": 50.0, "height": 50.0
+            }),
+        );
         assert!(cap_reg["width"].is_number());
         assert!(cap_reg["height"].is_number());
 
@@ -3467,41 +4161,59 @@ mod tests {
         assert!(cap_shot["width"].is_number());
         assert!(cap_shot["height"].is_number());
 
-        let clip_res = dispatch_command("set_clipboard_text", &serde_json::json!({ "text": "unit_test_clipboard" }));
+        let clip_res = dispatch_command(
+            "set_clipboard_text",
+            &serde_json::json!({ "text": "unit_test_clipboard" }),
+        );
         assert_eq!(clip_res["ok"], true);
     }
 
     #[test]
     fn test_dock_ask_ai_features() {
         // Math query
-        let math_ask = dispatch_command("dock_ask", &serde_json::json!({
-            "state": { "request": "25 * 4" }
-        }));
+        let math_ask = dispatch_command(
+            "dock_ask",
+            &serde_json::json!({
+                "state": { "request": "25 * 4" }
+            }),
+        );
         assert!(math_ask["reply"].as_str().unwrap().contains("100"));
 
         // Unit conversion query
-        let conv_ask = dispatch_command("dock_ask", &serde_json::json!({
-            "state": { "request": "10 km to miles" }
-        }));
+        let conv_ask = dispatch_command(
+            "dock_ask",
+            &serde_json::json!({
+                "state": { "request": "10 km to miles" }
+            }),
+        );
         assert!(conv_ask["reply"].as_str().unwrap().contains("6.21 miles"));
 
         // Action matching query
-        let vol_ask = dispatch_command("dock_ask", &serde_json::json!({
-            "state": { "request": "volume up" }
-        }));
+        let vol_ask = dispatch_command(
+            "dock_ask",
+            &serde_json::json!({
+                "state": { "request": "volume up" }
+            }),
+        );
         assert_eq!(vol_ask["answers"]["action"]["choice"], "volume_up");
         assert!(vol_ask["answers"]["is_command"]["noul"].as_f64().unwrap() >= 0.9);
 
         // System query
-        let sys_ask = dispatch_command("dock_ask", &serde_json::json!({
-            "state": { "request": "what is my cpu usage" }
-        }));
+        let sys_ask = dispatch_command(
+            "dock_ask",
+            &serde_json::json!({
+                "state": { "request": "what is my cpu usage" }
+            }),
+        );
         assert!(sys_ask["reply"].as_str().unwrap().contains("CPU"));
 
         // Dock tip
-        let tip_ask = dispatch_command("dock_ask", &serde_json::json!({
-            "state": { "request": "how to use tips" }
-        }));
+        let tip_ask = dispatch_command(
+            "dock_ask",
+            &serde_json::json!({
+                "state": { "request": "how to use tips" }
+            }),
+        );
         assert!(tip_ask["reply"].as_str().unwrap().contains("LumaBar Tips"));
     }
 
@@ -3510,7 +4222,10 @@ mod tests {
         let _guard = crate::voice::VOICE_TEST_MUTEX.lock().unwrap();
         let test_memo = "cmd_dispatch_test_memo";
 
-        let start = dispatch_command("voice_record_start", &serde_json::json!({ "id": test_memo }));
+        let start = dispatch_command(
+            "voice_record_start",
+            &serde_json::json!({ "id": test_memo }),
+        );
         let started = start["status"] == "recording";
         // Without a capture device the command must fail explicitly instead of
         // pretending to record.
@@ -3524,7 +4239,11 @@ mod tests {
 
             let list = dispatch_command("voice_list", &serde_json::Value::Null);
             assert!(list.is_array());
-            assert!(list.as_array().unwrap().iter().any(|m| m["id"] == test_memo));
+            assert!(list
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["id"] == test_memo));
 
             let play = dispatch_command("voice_play", &serde_json::json!({ "id": test_memo }));
             assert!(play["status"] == "playing" || play["status"] == "playback_dispatched");
@@ -3534,7 +4253,11 @@ mod tests {
         } else {
             assert!(start["message"].is_string());
             let list = dispatch_command("voice_list", &serde_json::Value::Null);
-            assert!(!list.as_array().unwrap().iter().any(|m| m["id"] == test_memo));
+            assert!(!list
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["id"] == test_memo));
         }
     }
 

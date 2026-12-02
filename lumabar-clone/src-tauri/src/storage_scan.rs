@@ -55,9 +55,7 @@ fn system_drive() -> String {
 }
 
 pub fn resolve_root(drive: Option<&str>) -> String {
-    drive
-        .and_then(normalize_drive)
-        .unwrap_or_else(system_drive)
+    drive.and_then(normalize_drive).unwrap_or_else(system_drive)
 }
 
 /// Returns the cached scan only while it is fresh for the requested drive.
@@ -68,9 +66,7 @@ pub fn cached(payload: &Value) -> Value {
         Err(poisoned) => poisoned.into_inner(),
     };
     match cache.as_ref() {
-        Some(entry)
-            if entry.root == root && crate::journal::now_ms() - entry.at < CACHE_TTL_MS =>
-        {
+        Some(entry) if entry.root == root && crate::journal::now_ms() - entry.at < CACHE_TTL_MS => {
             entry.payload.clone()
         }
         _ => Value::Null,
@@ -132,12 +128,7 @@ fn dir_size(path: &Path, deadline: Instant, depth: usize, truncated: &mut bool) 
             continue;
         }
         if file_type.is_dir() {
-            total = total.saturating_add(dir_size(
-                &entry.path(),
-                deadline,
-                depth + 1,
-                truncated,
-            ));
+            total = total.saturating_add(dir_size(&entry.path(), deadline, depth + 1, truncated));
         } else if file_type.is_file() {
             total = total.saturating_add(entry.metadata().map(|meta| meta.len()).unwrap_or(0));
         }

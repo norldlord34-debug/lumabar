@@ -233,7 +233,11 @@ fn fetch_coingecko_tickers(
             symbol: (*original).clone(),
             price,
             change_percent: change,
-            history: if history.len() >= 2 { history } else { Vec::new() },
+            history: if history.len() >= 2 {
+                history
+            } else {
+                Vec::new()
+            },
         });
     }
     results
@@ -243,9 +247,18 @@ fn parse_binance_ticker(item: &serde_json::Value) -> Option<CryptoTicker> {
     let sym = item.get("symbol")?.as_str()?.to_string();
     let last_price_str = item.get("lastPrice")?.as_str()?;
     let change_pct_str = item.get("priceChangePercent")?.as_str()?;
-    let open_str = item.get("openPrice").and_then(|v| v.as_str()).unwrap_or(last_price_str);
-    let high_str = item.get("highPrice").and_then(|v| v.as_str()).unwrap_or(last_price_str);
-    let low_str = item.get("lowPrice").and_then(|v| v.as_str()).unwrap_or(last_price_str);
+    let open_str = item
+        .get("openPrice")
+        .and_then(|v| v.as_str())
+        .unwrap_or(last_price_str);
+    let high_str = item
+        .get("highPrice")
+        .and_then(|v| v.as_str())
+        .unwrap_or(last_price_str);
+    let low_str = item
+        .get("lowPrice")
+        .and_then(|v| v.as_str())
+        .unwrap_or(last_price_str);
 
     let price = last_price_str.parse::<f64>().ok()?;
     let change_percent = change_pct_str.parse::<f64>().ok()?;

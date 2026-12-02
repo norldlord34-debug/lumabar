@@ -182,11 +182,7 @@ fn stem_matches_app_id(stem: &str, app_id: &str) -> bool {
 /// publish an AUMID, the visible label and finally the executable name are used;
 /// a grouped button can therefore badge every window of that process, which is
 /// preferable to inventing a single owner.
-fn resolve_targets(
-    app_id: &str,
-    label: &str,
-    windows: &[WindowContext],
-) -> Vec<isize> {
+fn resolve_targets(app_id: &str, label: &str, windows: &[WindowContext]) -> Vec<isize> {
     let app_id = app_id.trim().to_ascii_lowercase();
     if app_id.is_empty() {
         return Vec::new();
@@ -271,8 +267,8 @@ pub fn badge_png(count: u32) -> Option<Vec<u8>> {
     };
     let glyph_advance = 3 * scale;
     let gap = scale;
-    let text_width = text.chars().count() as i32 * glyph_advance
-        + (text.chars().count() as i32 - 1) * gap;
+    let text_width =
+        text.chars().count() as i32 * glyph_advance + (text.chars().count() as i32 - 1) * gap;
     let text_height = 5 * scale;
     let start_x = (SIZE as i32 - text_width) / 2;
     let start_y = (SIZE as i32 - text_height) / 2;
@@ -379,10 +375,7 @@ pub fn list() -> Vec<Value> {
                     entries.push((info.hwnd, count));
                     continue;
                 }
-                let app_id = info
-                    .automation_id
-                    .strip_prefix("Appid: ")
-                    .unwrap_or("");
+                let app_id = info.automation_id.strip_prefix("Appid: ").unwrap_or("");
                 let label = strip_state_suffix(&info.name);
                 for target in resolve_targets(app_id, &label, &windows) {
                     entries.push((target, count));
@@ -403,12 +396,7 @@ pub fn list() -> Vec<Value> {
 mod tests {
     use super::*;
 
-    fn window(
-        hwnd: isize,
-        title: &str,
-        path: &str,
-        aumid: Option<&str>,
-    ) -> WindowContext {
+    fn window(hwnd: isize, title: &str, path: &str, aumid: Option<&str>) -> WindowContext {
         let stem = path
             .rsplit(['\\', '/'])
             .next()
@@ -448,7 +436,10 @@ mod tests {
             strip_state_suffix("Explorador de archivos: 3 ventanas en ejecución anclado"),
             "Explorador de archivos"
         );
-        assert_eq!(strip_state_suffix("Google Chrome (2) anclado"), "Google Chrome");
+        assert_eq!(
+            strip_state_suffix("Google Chrome (2) anclado"),
+            "Google Chrome"
+        );
         assert_eq!(strip_state_suffix("WhatsApp anclado"), "WhatsApp");
         assert_eq!(strip_state_suffix("Outlook (new) anclado"), "Outlook (new)");
         assert_eq!(
@@ -569,10 +560,7 @@ mod tests {
                     if !info.class_name.contains("TaskListButton") {
                         continue;
                     }
-                    let app_id = info
-                        .automation_id
-                        .strip_prefix("Appid: ")
-                        .unwrap_or("");
+                    let app_id = info.automation_id.strip_prefix("Appid: ").unwrap_or("");
                     let label = strip_state_suffix(&info.name);
                     let count = count_of(&info);
                     if count.is_some() {

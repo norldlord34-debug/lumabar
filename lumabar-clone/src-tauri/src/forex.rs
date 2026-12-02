@@ -10,7 +10,11 @@ struct RateCache {
 static FOREX_CACHE: OnceLock<Mutex<RateCache>> = OnceLock::new();
 
 fn get_cache() -> &'static Mutex<RateCache> {
-    FOREX_CACHE.get_or_init(|| Mutex::new(RateCache { rates: HashMap::new() }))
+    FOREX_CACHE.get_or_init(|| {
+        Mutex::new(RateCache {
+            rates: HashMap::new(),
+        })
+    })
 }
 
 pub fn get_exchange_rate(base: &str, target: &str) -> serde_json::Value {

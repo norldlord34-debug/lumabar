@@ -53,7 +53,8 @@ def silent_stubs(path: Path) -> dict[str, str]:
     out: dict[str, str] = {}
     # Pattern fragments of an alternation whose `=>` is on a later line.
     pending: list[str] = []
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    for index, line in enumerate(lines):
         if "=>" not in line:
             fragment = compact(line)
             if fragment and PATTERN.match(fragment):
@@ -66,6 +67,16 @@ def silent_stubs(path: Path) -> dict[str, str]:
         candidate = "".join(pending) + head
         pending = []
         body = compact(tail.split("//")[0]).rstrip(",")
+        if body == "{":
+            # rustfmt expands `=> { literal }` into three lines. Keep
+            # classifying the literal so a fixed stub cannot stay budgeted.
+            for look in lines[index + 1 : index + 4]:
+                inner = compact(look.split("//")[0]).rstrip(",")
+                if inner in LITERALS:
+                    body = inner
+                    break
+                if inner == "}":
+                    break
         literal = LITERALS.get(body)
         if literal is None or not PATTERN.match(compact(candidate)):
             continue

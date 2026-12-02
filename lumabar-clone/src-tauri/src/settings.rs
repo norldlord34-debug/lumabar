@@ -23,6 +23,21 @@ pub struct AppSettings {
     pub alert_sound_enabled: Option<bool>,
     pub alert_sound_tone: Option<String>,
     pub dnd: Option<bool>,
+    #[serde(default)]
+    pub stocks_api_key: Option<String>,
+    #[serde(default)]
+    pub stocks_watchlist: Vec<String>,
+    #[serde(default)]
+    pub stocks_primary: Option<String>,
+    /// Native dock placement, added in 1.2.31. `dockDisplay` is the id chosen
+    /// in Settings > Dock > Display; `dockDisplayAll` puts a dock on every
+    /// screen; `dockDisplays` records the per-screen docked state.
+    #[serde(default)]
+    pub dock_display: Option<String>,
+    #[serde(default)]
+    pub dock_display_all: Option<bool>,
+    #[serde(default)]
+    pub dock_displays: HashMap<String, bool>,
 }
 
 static SETTINGS: Mutex<Option<AppSettings>> = Mutex::new(None);
@@ -32,6 +47,9 @@ static SETTINGS: Mutex<Option<AppSettings>> = Mutex::new(None);
 const MAGIC_PROTECTED: &[u8] = b"LMB1";
 const MAGIC_PLAIN: &[u8] = b"LMB0";
 
+/// Private state of the clone (settings, journal, file index). The original
+/// keeps these in its WebView2 profile/localStorage, so they must not land in
+/// the shared official data directory.
 pub fn data_dir() -> PathBuf {
     let path = if let Ok(local) = std::env::var("LOCALAPPDATA") {
         PathBuf::from(local).join("lumabar")
@@ -39,6 +57,23 @@ pub fn data_dir() -> PathBuf {
         PathBuf::from(user).join(".lumabar")
     } else {
         PathBuf::from(".lumabar")
+    };
+    let _ = fs::create_dir_all(&path);
+    path
+}
+
+/// Same data directory as the official app: `%APPDATA%\com.lumabar.dock`.
+/// Tests isolate it by redirecting `APPDATA`, never by touching the real one.
+pub fn official_dir() -> PathBuf {
+    let path = if let Ok(appdata) = std::env::var("APPDATA") {
+        PathBuf::from(appdata).join("com.lumabar.dock")
+    } else if let Ok(user) = std::env::var("USERPROFILE") {
+        PathBuf::from(user)
+            .join("AppData")
+            .join("Roaming")
+            .join("com.lumabar.dock")
+    } else {
+        PathBuf::from("com.lumabar.dock")
     };
     let _ = fs::create_dir_all(&path);
     path
@@ -163,13 +198,17 @@ mod tests {
         assert!(raw.starts_with(MAGIC_PROTECTED) || raw.starts_with(MAGIC_PLAIN));
 
         let loaded = load_settings();
-        assert_eq!(loaded.leetcode_username.as_deref(), Some("unit_test_settings"));
+        assert_eq!(
+            loaded.leetcode_username.as_deref(),
+            Some("unit_test_settings")
+        );
     }
 
     #[test]
     fn test_roundtrip_through_disk() {
         let saved = save_settings(|s| {
-            s.ai_keys.insert("unit_provider".to_string(), "secret-value".to_string());
+            s.ai_keys
+                .insert("unit_provider".to_string(), "secret-value".to_string());
         });
         assert_eq!(
             saved.ai_keys.get("unit_provider").map(String::as_str),

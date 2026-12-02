@@ -279,11 +279,8 @@ fn toolbar_icons(toolbar: isize, out: &mut Vec<Value>, seen: &mut Vec<String>) {
         let uid = u32::from_ne_bytes(data[pointer..pointer + 4].try_into().unwrap());
         // TRAYDATA: HWND, UINT uID, UINT uCallbackMessage, DWORD dwState, HICON.
         let icon_offset = if pointer == 8 { 24 } else { 16 };
-        let hicon = usize::from_ne_bytes(
-            data[icon_offset..icon_offset + pointer]
-                .try_into()
-                .unwrap(),
-        );
+        let hicon =
+            usize::from_ne_bytes(data[icon_offset..icon_offset + pointer].try_into().unwrap());
 
         let key = format!("{hwnd}:{uid}");
         if seen.iter().any(|existing| existing == &key) {
@@ -362,8 +359,14 @@ mod tests {
         for icon in list_icons() {
             let key = icon["key"].as_str().unwrap_or_default();
             assert!(!key.is_empty(), "every tray icon needs a key: {icon}");
-            assert!(icon["app"].as_str().is_some(), "app must be a string: {icon}");
-            assert!(icon["tip"].as_str().is_some(), "tip must be a string: {icon}");
+            assert!(
+                icon["app"].as_str().is_some(),
+                "app must be a string: {icon}"
+            );
+            assert!(
+                icon["tip"].as_str().is_some(),
+                "tip must be a string: {icon}"
+            );
             match icon["icon"].as_str() {
                 Some(url) => assert!(
                     url.starts_with("data:image/png;base64,"),

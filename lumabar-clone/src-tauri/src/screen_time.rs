@@ -4,7 +4,7 @@
 //! second while the user is at the keyboard. Five minutes without input is not
 //! counted, so an idle machine does not inflate the day. Samples are aggregated
 //! per local day, hour and executable, then persisted to
-//! `%LOCALAPPDATA%\lumabar\screen_time.json`.
+//! `%APPDATA%\com.lumabar.dock\screentime.db` using the original schema.
 //!
 //! When there is no data the payloads contain zeros because nothing has been
 //! measured yet, not because a value was invented. Keys are lowercase
@@ -13,24 +13,191 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::time::Duration;
 
-#[derive(Default, Serialize, Deserialize)]
+const SCHEMA: &str = "
+PRAGMA journal_mode=WAL;
+CREATE TABLE IF NOT EXISTS usage (
+  day TEXT NOT NULL, hour INTEGER NOT NULL, app TEXT NOT NULL, secs INTEGER NOT NULL,
+  PRIMARY KEY (day, hour, app));
+CREATE TABLE IF NOT EXISTS apps (app TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS days (
+  day TEXT PRIMARY KEY, switches INTEGER NOT NULL DEFAULT 0,
+  longest_secs INTEGER NOT NULL DEFAULT 0, longest_app TEXT, first_secs INTEGER);
+CREATE TABLE IF NOT EXISTS sites (
+  day TEXT NOT NULL, site TEXT NOT NULL, secs INTEGER NOT NULL, PRIMARY KEY (day, site));
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+";
+
+#[derive(Default, Serialize, Deserialize, Clone)]
 struct Store {
     /// day (`YYYY-MM-DD`) -> app key -> seconds in each of the 24 local hours
     days: HashMap<String, HashMap<String, [u64; 24]>>,
+    /// app stem -> real executable path
+    #[serde(default)]
+    paths: HashMap<String, String>,
+    #[serde(default)]
+    switches: HashMap<String, u32>,
+    /// seconds since local midnight of the first sample of the day
+    #[serde(default)]
+    first: HashMap<String, u32>,
+    #[serde(default)]
+    sites: HashMap<String, HashMap<String, u64>>,
+    #[serde(default)]
+    sites_on: bool,
+    #[serde(skip)]
+    last_app: Option<String>,
+    #[serde(skip)]
+    last_day: Option<String>,
 }
 
 static STORE: Mutex<Option<Store>> = Mutex::new(None);
+static CONN: Mutex<Option<rusqlite::Connection>> = Mutex::new(None);
 
-fn store_path() -> std::path::PathBuf {
-    crate::settings::data_dir().join("screen_time.json")
+fn db_path() -> std::path::PathBuf {
+    crate::settings::official_dir().join("screentime.db")
+}
+
+/// One long-lived connection: keeping it open is what keeps `-wal` and `-shm`
+/// alive while the app runs, exactly like the original.
+fn with_conn<T>(f: impl FnOnce(&mut rusqlite::Connection) -> Option<T>) -> Option<T> {
+    let mut guard = CONN.lock().ok()?;
+    if guard.is_none() {
+        let conn = rusqlite::Connection::open(db_path()).ok()?;
+        let _ = conn.busy_timeout(Duration::from_millis(2500));
+        conn.execute_batch(SCHEMA).ok()?;
+        *guard = Some(conn);
+    }
+    f(guard.as_mut()?)
+}
+
+fn stem_from_key(key: &str, path: Option<&str>) -> String {
+    let source = path.filter(|value| !value.trim().is_empty()).unwrap_or(key);
+    std::path::Path::new(source)
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_lowercase())
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or_else(|| key.to_lowercase())
+}
+
+fn db_key(stem: &str, paths: &HashMap<String, String>) -> String {
+    paths
+        .get(stem)
+        .map(|path| path.trim().to_lowercase())
+        .filter(|path| !path.is_empty())
+        .unwrap_or_else(|| stem.to_string())
 }
 
 fn load() -> Store {
-    std::fs::read(store_path())
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Store>(&bytes).ok())
-        .unwrap_or_default()
+    let mut store = Store::default();
+    let _ = with_conn(|conn| {
+        let mut key_to_stem: HashMap<String, String> = HashMap::new();
+        if let Ok(mut stmt) = conn.prepare("SELECT app, path FROM apps") {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            }) {
+                for (app, path) in rows.flatten() {
+                    let stem = stem_from_key(&app, Some(&path));
+                    key_to_stem.insert(app, stem.clone());
+                    if !path.trim().is_empty() {
+                        store.paths.insert(stem, path);
+                    }
+                }
+            }
+        }
+        if let Ok(mut stmt) = conn.prepare("SELECT day, hour, app, secs FROM usage") {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            }) {
+                for (day, hour, app, secs) in rows.flatten() {
+                    if (0..24).contains(&hour) && secs > 0 {
+                        let stem = key_to_stem
+                            .get(&app)
+                            .cloned()
+                            .unwrap_or_else(|| stem_from_key(&app, None));
+                        store
+                            .days
+                            .entry(day)
+                            .or_default()
+                            .entry(stem)
+                            .or_insert([0u64; 24])[hour as usize] = secs as u64;
+                    }
+                }
+            }
+        }
+        if let Ok(mut stmt) = conn.prepare("SELECT day, switches, first_secs FROM days") {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                ))
+            }) {
+                for (day, switches, first_secs) in rows.flatten() {
+                    if switches > 0 {
+                        store.switches.insert(day.clone(), switches as u32);
+                    }
+                    if let Some(secs) = first_secs.filter(|value| *value >= 0) {
+                        store.first.insert(day, secs.min(u32::MAX as i64) as u32);
+                    }
+                }
+            }
+        }
+        if let Ok(mut stmt) = conn.prepare("SELECT day, site, secs FROM sites") {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            }) {
+                for (day, site, secs) in rows.flatten() {
+                    if secs > 0 {
+                        store
+                            .sites
+                            .entry(day)
+                            .or_default()
+                            .entry(site)
+                            .and_modify(|value| *value += secs as u64)
+                            .or_insert(secs as u64);
+                    }
+                }
+            }
+        }
+        store.sites_on = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'sites'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+            .map(|value| value == "1")
+            .unwrap_or(false);
+        Some(())
+    });
+
+    if store.days.is_empty() {
+        let legacy = crate::settings::data_dir().join("screen_time.json");
+        if let Some(old) = std::fs::read(legacy)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Store>(&bytes).ok())
+        {
+            if !old.days.is_empty() {
+                store.days = old.days;
+                store.paths = old.paths;
+                store.switches = old.switches;
+                store.first = old.first;
+                store.sites = old.sites;
+                store.sites_on = old.sites_on;
+            }
+        }
+    }
+    store
 }
 
 fn with_store<T>(f: impl FnOnce(&mut Store) -> T) -> T {
@@ -47,14 +214,70 @@ fn with_store<T>(f: impl FnOnce(&mut Store) -> T) -> T {
 /// Persists the in-memory samples. Called every minute by the sampler and from
 /// the command that reads a day, so an abrupt exit loses at most a minute.
 pub fn flush() {
-    let bytes = with_store(|store| serde_json::to_vec(store).ok());
-    if let Some(bytes) = bytes {
-        let path = store_path();
-        let tmp = path.with_extension("tmp");
-        if std::fs::write(&tmp, bytes).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
+    let snapshot = with_store(|store| store.clone());
+    flush_store(&snapshot);
+}
+
+fn flush_store(store: &Store) {
+    let _ = with_conn(|conn| {
+        let tx = conn.transaction().ok()?;
+        tx.execute("DELETE FROM usage", []).ok()?;
+        tx.execute("DELETE FROM days", []).ok()?;
+        tx.execute("DELETE FROM sites", []).ok()?;
+        for (day, apps) in &store.days {
+            let mut longest: Option<(&str, u64)> = None;
+            for (stem, hours) in apps {
+                let total: u64 = hours.iter().sum();
+                if total > 0 && longest.map_or(true, |(_, secs)| total > secs) {
+                    longest = Some((stem.as_str(), total));
+                }
+                let key = db_key(stem, &store.paths);
+                for (hour, secs) in hours.iter().enumerate() {
+                    if *secs == 0 {
+                        continue;
+                    }
+                    let _ = tx.execute(
+                        "INSERT OR REPLACE INTO usage (day, hour, app, secs) VALUES (?1, ?2, ?3, ?4)",
+                        rusqlite::params![day, hour as i64, key, *secs as i64],
+                    );
+                }
+                let path = store.paths.get(stem).cloned().unwrap_or_default();
+                let _ = tx.execute(
+                    "INSERT OR REPLACE INTO apps (app, name, path) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![key, display_name(stem), path],
+                );
+            }
+            let (longest_secs, longest_app) = longest
+                .map(|(stem, secs)| (secs as i64, Some(db_key(stem, &store.paths))))
+                .unwrap_or((0, None));
+            let switches = *store.switches.get(day).unwrap_or(&0) as i64;
+            let first = store.first.get(day).map(|value| *value as i64);
+            let _ = tx.execute(
+                "INSERT OR REPLACE INTO days (day, switches, longest_secs, longest_app, first_secs) VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![day, switches, longest_secs, longest_app, first],
+            );
         }
-    }
+        for (day, sites) in &store.sites {
+            for (site, secs) in sites {
+                if *secs > 0 {
+                    let _ = tx.execute(
+                        "INSERT OR REPLACE INTO sites (day, site, secs) VALUES (?1, ?2, ?3)",
+                        rusqlite::params![day, site, *secs as i64],
+                    );
+                }
+            }
+        }
+        if store.sites_on {
+            let _ = tx.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('sites', '1')",
+                [],
+            );
+        } else {
+            let _ = tx.execute("DELETE FROM settings WHERE key = 'sites'", []);
+        }
+        tx.commit().ok()?;
+        Some(())
+    });
 }
 
 #[repr(C)]
@@ -75,12 +298,14 @@ extern "system" {
     fn GetLocalTime(time: *mut SystemTime);
 }
 
-fn local_now() -> (String, usize) {
+fn local_now() -> (String, usize, u32) {
     let mut time = SystemTime::default();
     unsafe { GetLocalTime(&mut time) };
+    let hour = (time.hour as usize).min(23);
     (
         format!("{:04}-{:02}-{:02}", time.year, time.month, time.day),
-        (time.hour as usize).min(23),
+        hour,
+        hour as u32 * 3600 + time.minute as u32 * 60 + time.second as u32,
     )
 }
 
@@ -132,17 +357,137 @@ fn valid_day(day: &str) -> bool {
 }
 
 /// Records one second of foreground use for `app` at the current local time.
-pub fn record(app: &str) {
+pub fn record(app: &str, path: &str) {
     let key = app.trim().to_lowercase();
     if key.is_empty() {
         return;
     }
-    let (day, hour) = local_now();
+    let path = path.trim();
+    let (day, hour, second) = local_now();
     with_store(|store| {
+        store.first.entry(day.clone()).or_insert(second);
+        if store.last_day.as_deref() != Some(day.as_str()) {
+            store.last_day = Some(day.clone());
+            store.last_app = None;
+        }
+        if let Some(previous) = store.last_app.replace(key.clone()) {
+            if previous != key {
+                *store.switches.entry(day.clone()).or_default() += 1;
+            }
+        }
+        if !path.is_empty() {
+            store.paths.insert(key.clone(), path.to_string());
+        }
         let apps = store.days.entry(day).or_default();
         let hours = apps.entry(key).or_insert([0u64; 24]);
         hours[hour] += 1;
     });
+}
+
+/// Browser process stems whose window titles are used (like the original) to
+/// count sites by name. Unknown titles fall into "Other pages"; no URL or page
+/// title is stored.
+const BROWSER_STEMS: &[&str] = &[
+    "chrome",
+    "msedge",
+    "brave",
+    "firefox",
+    "opera",
+    "vivaldi",
+    "arc",
+    "zen",
+    "librewolf",
+    "waterfox",
+    "chromium",
+    "thorium",
+];
+
+const SITE_NAMES: &[&str] = &[
+    "Google Docs",
+    "Google Drive",
+    "Google Calendar",
+    "Google Maps",
+    "Stack Overflow",
+    "Hacker News",
+    "ChatGPT",
+    "Claude",
+    "YouTube",
+    "GitHub",
+    "Google",
+    "Gmail",
+    "Twitter",
+    "Reddit",
+    "Facebook",
+    "Instagram",
+    "LinkedIn",
+    "Netflix",
+    "Twitch",
+    "Discord",
+    "WhatsApp",
+    "Wikipedia",
+    "Amazon",
+    "Notion",
+    "Figma",
+    "Spotify",
+    "Kick",
+    "TikTok",
+    "Pinterest",
+    "Medium",
+    "Substack",
+    "Outlook",
+    "Teams",
+    "Slack",
+    "Trello",
+    "Jira",
+    "Linear",
+    "Vercel",
+    "Netlify",
+    "Cloudflare",
+    "Microsoft",
+    "Apple",
+];
+
+pub fn record_title(app: &str, title: &str) {
+    if !BROWSER_STEMS.contains(&app.trim().to_lowercase().as_str()) {
+        return;
+    }
+    let Some(site) = site_from_title(title) else {
+        return;
+    };
+    let (day, _, _) = local_now();
+    with_store(|store| {
+        if store.sites_on {
+            *store.sites.entry(day).or_default().entry(site).or_insert(0) += 1;
+        }
+    });
+}
+
+fn site_from_title(title: &str) -> Option<String> {
+    let title = title.trim();
+    if title.is_empty() {
+        return None;
+    }
+    let lower = title.to_lowercase();
+    for name in SITE_NAMES {
+        if lower.contains(&name.to_lowercase()) {
+            return Some((*name).to_string());
+        }
+    }
+    Some("Other pages".to_string())
+}
+
+pub fn set_sites(on: bool) {
+    with_store(|store| {
+        store.sites_on = on;
+        if !on {
+            store.sites.clear();
+        }
+    });
+    flush();
+}
+
+pub fn sites_enabled() -> bool {
+    with_store(|store| store.sites_on)
 }
 
 fn display_name(key: &str) -> String {
@@ -208,14 +553,34 @@ pub fn day_payload(requested: Option<&str>) -> serde_json::Value {
         .unwrap_or_else(|| today.clone());
     let previous = shift_day(&day, -1);
 
-    let (apps, previous_total) = with_store(|store| {
+    let (apps, previous_total, switches, first_secs, sites, sites_on) = with_store(|store| {
         let apps = store.days.get(&day).cloned().unwrap_or_default();
         let previous_total = previous
             .as_ref()
             .and_then(|date| store.days.get(date))
             .map(totals)
             .unwrap_or(0);
-        (apps, previous_total)
+        let switches = *store.switches.get(&day).unwrap_or(&0);
+        let first_secs = store.first.get(&day).copied();
+        let mut sites: Vec<(String, u64)> = store
+            .sites
+            .get(&day)
+            .map(|values| {
+                values
+                    .iter()
+                    .map(|(site, secs)| (site.clone(), *secs))
+                    .collect()
+            })
+            .unwrap_or_default();
+        sites.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        (
+            apps,
+            previous_total,
+            switches,
+            first_secs,
+            sites,
+            store.sites_on,
+        )
     });
 
     let total = totals(&apps);
@@ -224,13 +589,21 @@ pub fn day_payload(requested: Option<&str>) -> serde_json::Value {
         .map(|(key, hours)| (key, hours.iter().sum::<u64>()))
         .max_by_key(|(_, secs)| *secs)
         .filter(|(_, secs)| *secs > 0)
-        .map(|(key, _)| key.clone());
+        .map(|(key, secs)| (key.clone(), secs));
 
     serde_json::json!({
         "day": day,
         "totalSecs": total,
         "previousTotalSecs": previous_total,
-        "longestApp": longest,
+        "longestApp": longest.as_ref().map(|(key, _)| key.clone()),
+        "longestSecs": longest.as_ref().map(|(_, secs)| *secs).unwrap_or(0),
+        "switches": switches,
+        "firstSecs": first_secs,
+        "sitesOn": sites_on,
+        "sites": sites
+            .into_iter()
+            .map(|(site, secs)| serde_json::json!({ "site": site, "secs": secs }))
+            .collect::<Vec<_>>(),
         "hours": hour_list(&apps),
         "apps": app_list(&apps),
     })
@@ -273,7 +646,7 @@ pub fn week_payload(end: Option<&str>) -> serde_json::Value {
 /// Dock tile: today's total (optionally for one app) and 24 hourly numbers,
 /// which is exactly what the sparkline indexes.
 pub fn tile_payload(app: Option<&str>) -> serde_json::Value {
-    let (day, _) = local_now();
+    let (day, _, _) = local_now();
     let filter = app
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -340,8 +713,8 @@ mod tests {
     #[test]
     fn recorded_seconds_are_attributed_to_the_current_hour() {
         // A key no other test uses, attributed through the same public path.
-        record("lumabar-screen-time-test");
-        let (day, hour) = local_now();
+        record("lumabar-screen-time-test", "");
+        let (day, hour, _) = local_now();
         let payload = day_payload(Some(&day));
         let entry = payload["hours"]
             .as_array()
@@ -358,5 +731,35 @@ mod tests {
             }
         });
         flush();
+    }
+}
+
+#[cfg(test)]
+mod site_tests {
+    use super::site_from_title;
+
+    #[test]
+    fn browser_titles_map_to_known_site_names() {
+        assert_eq!(
+            site_from_title("GitHub - user/repo - Brave").as_deref(),
+            Some("GitHub")
+        );
+        assert_eq!(
+            site_from_title("Absi Live Stream - Watch Live on KICK - Brave").as_deref(),
+            Some("Kick")
+        );
+        assert_eq!(
+            site_from_title("Google Docs - Brave").as_deref(),
+            Some("Google Docs")
+        );
+    }
+
+    #[test]
+    fn unknown_titles_are_bucketed_without_leaking_the_title() {
+        assert_eq!(
+            site_from_title("A private page - Chrome").as_deref(),
+            Some("Other pages")
+        );
+        assert_eq!(site_from_title("   "), None);
     }
 }

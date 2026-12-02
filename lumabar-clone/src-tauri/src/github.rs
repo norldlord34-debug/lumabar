@@ -38,7 +38,10 @@ pub fn github_pat_sign_in(token: &str) -> Result<serde_json::Value, String> {
         .map_err(|e| format!("GitHub is unreachable: {}", e))?;
 
     if !resp.status().is_success() {
-        return Err(format!("GitHub rejected the token (HTTP {})", resp.status().as_u16()));
+        return Err(format!(
+            "GitHub rejected the token (HTTP {})",
+            resp.status().as_u16()
+        ));
     }
 
     let data: serde_json::Value = resp
@@ -104,7 +107,10 @@ pub fn github_fetch_contributions() -> serde_json::Value {
     }
 }
 
-fn query_github_graphql_contributions(token: &str, login: &str) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+fn query_github_graphql_contributions(
+    token: &str,
+    login: &str,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(5))
         .build()?;
@@ -182,7 +188,10 @@ pub fn github_device_start(client_id: &str) -> serde_json::Value {
         client_id
     };
 
-    if let Ok(client) = reqwest::blocking::Client::builder().timeout(Duration::from_secs(5)).build() {
+    if let Ok(client) = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+    {
         if let Ok(resp) = client
             .post("https://github.com/login/device/code")
             .header("Accept", "application/json")
@@ -194,7 +203,9 @@ pub fn github_device_start(client_id: &str) -> serde_json::Value {
             .send()
         {
             if let Ok(data) = resp.json::<serde_json::Value>() {
-                if let (Some(dc), Some(uc)) = (data["device_code"].as_str(), data["user_code"].as_str()) {
+                if let (Some(dc), Some(uc)) =
+                    (data["device_code"].as_str(), data["user_code"].as_str())
+                {
                     return json!({
                         "deviceCode": dc,
                         "userCode": uc,
@@ -224,7 +235,10 @@ pub fn github_device_poll(client_id: &str, device_code: &str) -> serde_json::Val
         return json!({ "status": "failed", "message": "missing device code" });
     }
 
-    if let Ok(client) = reqwest::blocking::Client::builder().timeout(Duration::from_secs(5)).build() {
+    if let Ok(client) = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+    {
         if let Ok(resp) = client
             .post("https://github.com/login/oauth/access_token")
             .header("Accept", "application/json")
@@ -286,12 +300,14 @@ pub fn github_fetch_overview() -> serde_json::Value {
     let s = load_settings();
     let login = match s.github_login {
         Some(ref l) if !l.is_empty() => l.clone(),
-        _ => return json!({
-            "login": null,
-            "unread": null,
-            "openPrs": null,
-            "stars": null
-        }),
+        _ => {
+            return json!({
+                "login": null,
+                "unread": null,
+                "openPrs": null,
+                "stars": null
+            })
+        }
     };
 
     let token = match s.github_token.clone() {

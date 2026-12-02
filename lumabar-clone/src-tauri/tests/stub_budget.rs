@@ -49,6 +49,14 @@ fn compact(text: &str) -> String {
     text.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
+fn literal(body: &str) -> Option<&'static str> {
+    match body {
+        "serde_json::json!([])" => Some("[]"),
+        "serde_json::Value::Null" => Some("null"),
+        _ => None,
+    }
+}
+
 /// A match pattern made only of quoted slugs and `|`: `"a" | "b"`, `| "c"`.
 /// JSON object keys and nested `None =>` arms do not survive this shape.
 fn is_pattern(fragment: &str) -> bool {
@@ -93,7 +101,9 @@ fn silent_stubs(source: &str) -> BTreeMap<String, &'static str> {
     let mut out = BTreeMap::new();
     // Pattern fragments of an alternation whose `=>` is on a later line.
     let mut pending = String::new();
-    for line in source.lines() {
+    let lines: Vec<&str> = source.lines().collect();
+    for (index, line) in lines.iter().enumerate() {
+        let line = *line;
         if !line.contains("=>") {
             let fragment = compact(line);
             if !fragment.is_empty() && is_pattern(&fragment) {
@@ -110,10 +120,22 @@ fn silent_stubs(source: &str) -> BTreeMap<String, &'static str> {
         pending.clear();
         let body = compact(tail.split("//").next().unwrap_or(tail));
         let body = body.trim_end_matches(',');
-        let literal = match body {
-            "serde_json::json!([])" => "[]",
-            "serde_json::Value::Null" => "null",
-            _ => continue,
+        // rustfmt expands `=> { literal }` into three lines. Look through the
+        // short block so the gate still sees that arm.
+        let body = if body == "{" {
+            lines
+                .iter()
+                .skip(index + 1)
+                .take(3)
+                .map(|look| compact(look.split("//").next().unwrap_or(look)))
+                .find(|inner| literal(inner.trim_end_matches(',')).is_some())
+                .map(|inner| inner.trim_end_matches(',').to_string())
+                .unwrap_or_default()
+        } else {
+            body.to_string()
+        };
+        let Some(literal) = literal(&body) else {
+            continue;
         };
         if !is_pattern(&compact(&candidate)) {
             continue;
@@ -126,8 +148,7 @@ fn silent_stubs(source: &str) -> BTreeMap<String, &'static str> {
 }
 
 fn budget_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../scripts/forensics/stub-budget.json")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/forensics/stub-budget.json")
 }
 
 fn declared_budget() -> BTreeSet<String> {
@@ -146,10 +167,8 @@ fn declared_budget() -> BTreeSet<String> {
 
 #[test]
 fn silent_empty_budget_is_exact() {
-    let source = fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/commands.rs"),
-    )
-    .expect("cannot read src/commands.rs");
+    let source = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/commands.rs"))
+        .expect("cannot read src/commands.rs");
 
     let stubs = silent_stubs(&source);
     let found: BTreeSet<String> = stubs.keys().cloned().collect();
