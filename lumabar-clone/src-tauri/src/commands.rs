@@ -83,6 +83,17 @@ pub fn is_oauth_command(cmd: &str) -> bool {
             | "calendar_feed_remove"
             | "calendar_sync"
             | "ocr_copy_text"
+            // Slow WinRT/GDI paths: the Windows radio API waits on its own
+            // async operations (and the consent prompt), the Bluetooth device
+            // lists walk the WinRT device tree, and the popover backdrop is a
+            // full-screen GDI copy. None of them may block the UI thread.
+            | "get_radio_states"
+            | "set_radio_state"
+            | "get_extra_toggle_states"
+            | "set_extra_toggle_state"
+            | "capture_backdrop"
+            | "bluetooth_devices"
+            | "bluetooth_set_connected"
     )
 }
 

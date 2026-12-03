@@ -49,6 +49,13 @@ use tauri::{Emitter, Manager};
 /// focus would close the panel during its initial `show()`.
 static POPOVER_HAD_FOCUS: AtomicBool = AtomicBool::new(false);
 
+/// One glass capture at a time. `capture_glass_frame` runs on a worker thread
+/// because a GDI screen copy can stall for tens of seconds when a
+/// hardware-accelerated fullscreen app is in front, and that stall must never
+/// freeze the dock's UI thread. Requests that arrive while one is in flight get
+/// the 8-byte "no frame" reply so the page keeps its previous texture.
+static GLASS_CAPTURE_BUSY: AtomicBool = AtomicBool::new(false);
+
 /// Runtime diagnostic, inert unless `LUMABAR_SELFCHECK` is set.
 ///
 /// It reports three things that are measured, not inferred:
@@ -1141,20 +1148,30 @@ pub fn run() {
                     .and_then(|win| win.hwnd().ok())
                     .map(|hwnd| hwnd.0 as win32::HWND)
                     .unwrap_or(0);
-                let temporary_exclusion = dock != 0 && !win32::capture_is_excluded();
-                if temporary_exclusion {
-                    win32::set_window_capture_affinity(dock, true);
+                let x = field("x");
+                let y = field("y");
+                let width = field("width");
+                let height = field("height");
+                let resolver = invoke.resolver.clone();
+                // A blocked BitBlt here used to freeze every LumaBar window
+                // until Windows marked it "Not responding", so the capture is
+                // moved off the UI thread and coalesced to one at a time.
+                if GLASS_CAPTURE_BUSY.swap(true, Ordering::SeqCst) {
+                    resolver.resolve(tauri::ipc::Response::new(vec![0u8; 8]));
+                    return true;
                 }
-                let bytes = win32::capture_glass_frame(
-                    field("x"),
-                    field("y"),
-                    field("width"),
-                    field("height"),
-                );
-                if temporary_exclusion {
-                    win32::set_window_capture_affinity(dock, win32::capture_is_excluded());
-                }
-                invoke.resolver.resolve(tauri::ipc::Response::new(bytes));
+                std::thread::spawn(move || {
+                    let temporary_exclusion = dock != 0 && !win32::capture_is_excluded();
+                    if temporary_exclusion {
+                        win32::set_window_capture_affinity(dock, true);
+                    }
+                    let bytes = win32::capture_glass_frame(x, y, width, height);
+                    if temporary_exclusion {
+                        win32::set_window_capture_affinity(dock, win32::capture_is_excluded());
+                    }
+                    resolver.resolve(tauri::ipc::Response::new(bytes));
+                    GLASS_CAPTURE_BUSY.store(false, Ordering::SeqCst);
+                });
                 return true;
             }
 
