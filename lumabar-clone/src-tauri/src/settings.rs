@@ -38,6 +38,45 @@ pub struct AppSettings {
     pub dock_display_all: Option<bool>,
     #[serde(default)]
     pub dock_displays: HashMap<String, bool>,
+    /// Gmail OAuth. The client id/secret are the user's own Google Cloud
+    /// desktop-app client. Tokens are DPAPI-protected by the settings file and
+    /// are never returned through IPC.
+    #[serde(default)]
+    pub gmail_client_id: Option<String>,
+    #[serde(default)]
+    pub gmail_client_secret: Option<String>,
+    #[serde(default)]
+    pub gmail_refresh_token: Option<String>,
+    #[serde(default)]
+    pub gmail_access_token: Option<String>,
+    #[serde(default)]
+    pub gmail_access_expires_at: Option<i64>,
+    #[serde(default)]
+    pub gmail_email: Option<String>,
+    /// Outlook device-code OAuth. Microsoft requires an application (client)
+    /// id; public clients do not use a secret.
+    #[serde(default)]
+    pub outlook_refresh_token: Option<String>,
+    #[serde(default)]
+    pub outlook_access_token: Option<String>,
+    #[serde(default)]
+    pub outlook_access_expires_at: Option<i64>,
+    #[serde(default)]
+    pub outlook_email: Option<String>,
+    /// Google Search Console OAuth, separate from the Gmail client so scopes
+    /// and consent stay independent.
+    #[serde(default)]
+    pub search_console_client_id: Option<String>,
+    #[serde(default)]
+    pub search_console_client_secret: Option<String>,
+    #[serde(default)]
+    pub search_console_refresh_token: Option<String>,
+    #[serde(default)]
+    pub search_console_access_token: Option<String>,
+    #[serde(default)]
+    pub search_console_access_expires_at: Option<i64>,
+    #[serde(default)]
+    pub search_console_site: Option<String>,
 }
 
 static SETTINGS: Mutex<Option<AppSettings>> = Mutex::new(None);

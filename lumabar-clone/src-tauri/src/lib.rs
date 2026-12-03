@@ -1,22 +1,29 @@
 pub mod ai_usage;
 pub mod audio;
+pub mod calendar;
 pub mod claude_local;
 pub mod commands;
 pub mod crypto;
 pub mod file_index;
 pub mod forex;
 pub mod github;
+pub mod gmail;
 pub mod hotkeys;
 pub mod journal;
 pub mod jump_list;
 pub mod leetcode;
 pub mod media;
 pub mod network;
+pub mod oauth;
+pub mod ocr;
 pub mod official_data;
+pub mod opencode;
+pub mod outlook;
 pub mod overlay;
 pub mod radios;
 pub mod satellite;
 pub mod screen_time;
+pub mod search_console;
 pub mod secret;
 pub mod settings;
 pub mod signals;
@@ -748,12 +755,14 @@ pub fn run() {
             overlay::set_app_handle(handle.clone());
             hotkeys::start(handle.clone());
             satellite::watch(handle.clone());
+            win32::start_attention_watcher(handle.clone());
 
             if let Some(main_win) = handle.get_webview_window("main") {
                 configure_transparent_window(&main_win);
 
                 official_data::init();
                 signals::init();
+                file_index::init();
                 std::thread::spawn(|| loop {
                     std::thread::sleep(std::time::Duration::from_secs(3));
                     official_data::sync_dock_monitor();
@@ -775,6 +784,14 @@ pub fn run() {
                     let _ = main_win.set_position(tauri::Position::Physical(
                         tauri::PhysicalPosition::new(x, y),
                     ));
+                    #[cfg(target_os = "windows")]
+                    if let Ok(hwnd) = main_win.hwnd() {
+                        win32::sync_dock_appbar(
+                            hwnd.0 as win32::HWND,
+                            true,
+                            win32::DOCK_AT_TOP.load(std::sync::atomic::Ordering::SeqCst),
+                        );
+                    }
                     // The setup callback runs before WebView2's controller is
                     // ready; that early set_zoom is ignored. Reapply once the
                     // page exists so the first dock also gets its DPR.
@@ -974,11 +991,19 @@ pub fn run() {
                                     covered_last = Some(covered);
                                     let _ = emitter.emit("dock-covered", covered);
                                     if covered {
+                                        win32::remove_dock_appbar(hwnd);
                                         win32::set_window_visible(hwnd, false);
                                         hidden_for_fullscreen = true;
                                         signature = None;
                                     } else if hidden_for_fullscreen {
                                         win32::set_window_visible(hwnd, true);
+                                        win32::sync_dock_appbar(
+                                            hwnd,
+                                            !win32::DOCK_IS_HIDDEN
+                                                .load(std::sync::atomic::Ordering::SeqCst),
+                                            win32::DOCK_AT_TOP
+                                                .load(std::sync::atomic::Ordering::SeqCst),
+                                        );
                                         hidden_for_fullscreen = false;
                                     }
                                 }
@@ -1058,10 +1083,17 @@ pub fn run() {
                                 continue;
                             }
                             if is_covered {
+                                win32::remove_dock_appbar(hwnd);
                                 win32::set_window_visible(hwnd, false);
                                 hidden.insert(label);
                             } else if hidden.remove(&label) {
                                 win32::set_window_visible(hwnd, true);
+                                win32::sync_dock_appbar(
+                                    hwnd,
+                                    !win32::DOCK_IS_HIDDEN
+                                        .load(std::sync::atomic::Ordering::SeqCst),
+                                    win32::DOCK_AT_TOP.load(std::sync::atomic::Ordering::SeqCst),
+                                );
                             }
                         }
                         covered.retain(|label, _| alive.contains(label));
@@ -1162,6 +1194,28 @@ pub fn run() {
                 tauri::ipc::InvokeBody::Json(v) => v.clone(),
                 tauri::ipc::InvokeBody::Raw(_) => serde_json::Value::Null,
             };
+
+            if commands::is_oauth_command(cmd) {
+                // A wait for the browser callback (or a slow provider) must not
+                // block Tauri's IPC/main thread: Cancel and repaint stay live.
+                let resolver = invoke.resolver.clone();
+                let app = app.clone();
+                let command = cmd.to_string();
+                std::thread::spawn(move || {
+                    match commands::handle_command_result(&app, &command, &payload) {
+                        Ok(value) => {
+                            if command == "gmail_sign_in" {
+                                let _ = app.emit("gmail-connected", ());
+                            } else if command == "search_console_sign_in" {
+                                let _ = app.emit("search-console-changed", ());
+                            }
+                            resolver.resolve(value)
+                        }
+                        Err(error) => resolver.reject(error),
+                    }
+                });
+                return true;
+            }
 
             let result = commands::handle_command(&app, cmd, &payload);
             invoke.resolver.resolve(result);

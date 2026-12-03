@@ -177,11 +177,41 @@ fn label_for(id: &str) -> String {
 
 fn destroy_label(app: &AppHandle, label: &str) {
     if let Some(window) = app.get_webview_window(label) {
+        if let Ok(hwnd) = window.hwnd() {
+            crate::win32::remove_dock_appbar(hwnd.0 as crate::win32::HWND);
+        }
         let _ = window.destroy();
     }
     if active_label() == label {
         set_active("main");
     }
+}
+
+fn dock_target(
+    mon_x: i32,
+    mon_y: i32,
+    mon_w: i32,
+    mon_h: i32,
+    dock_w: i32,
+    dock_h: i32,
+    dpr: f64,
+    at_top: bool,
+    lift: i32,
+    hidden: bool,
+) -> (i32, i32) {
+    let (x, visible_y) = dock_origin(mon_x, mon_y, mon_w, mon_h, dock_w, dock_h, at_top, lift);
+    if !hidden {
+        return (x, visible_y);
+    }
+    // Match the main dock's autohide position: leave only the hover edge on
+    // screen so the pointer can bring it back, but reserve no work area.
+    let edge = (4.0 * dpr).round() as i32;
+    let hidden_y = if at_top {
+        mon_y - dock_h + edge
+    } else {
+        mon_y + mon_h - edge
+    };
+    (x, hidden_y)
 }
 
 fn build_dock(app: &AppHandle, label: &str, display: &DisplayInfo) -> Option<()> {
@@ -195,15 +225,18 @@ fn build_dock(app: &AppHandle, label: &str, display: &DisplayInfo) -> Option<()>
     let (dock_w, dock_h) = crate::official_data::dock_physical_size(display.width, native);
     let at_top = crate::win32::DOCK_AT_TOP.load(std::sync::atomic::Ordering::SeqCst);
     let lift = crate::win32::DOCK_LIFT.load(std::sync::atomic::Ordering::SeqCst);
-    let (x, y) = dock_origin(
+    let hidden = crate::win32::DOCK_IS_HIDDEN.load(std::sync::atomic::Ordering::SeqCst);
+    let (x, y) = dock_target(
         display.x,
         display.y,
         display.width as i32,
         display.height as i32,
         dock_w,
         dock_h,
+        dpr,
         at_top,
         (lift as f64 * dpr).round() as i32,
+        hidden,
     );
     let window = WebviewWindowBuilder::new(app, label, WebviewUrl::App("index.html".into()))
         .title("lumabar")
@@ -223,6 +256,18 @@ fn build_dock(app: &AppHandle, label: &str, display: &DisplayInfo) -> Option<()>
     let _ = window.set_position(PhysicalPosition::new(x, y));
     let _ = window.set_size(PhysicalSize::new(dock_w as u32, dock_h as u32));
     let _ = window.show();
+    if !hidden {
+        if let Ok(hwnd) = window.hwnd() {
+            crate::win32::set_dock_appbar(
+                hwnd.0 as crate::win32::HWND,
+                x,
+                y,
+                dock_w,
+                dock_h,
+                at_top,
+            );
+        }
+    }
     Some(())
 }
 
@@ -261,6 +306,7 @@ fn main_is_docked(displays: &[DisplayInfo], all: bool, docked: &HashMap<String, 
 pub fn reposition(app: &AppHandle) {
     let at_top = crate::win32::DOCK_AT_TOP.load(std::sync::atomic::Ordering::SeqCst);
     let lift = crate::win32::DOCK_LIFT.load(std::sync::atomic::Ordering::SeqCst);
+    let hidden = crate::win32::DOCK_IS_HIDDEN.load(std::sync::atomic::Ordering::SeqCst);
     for (label, window) in app.webview_windows() {
         if !label.starts_with("dock-") {
             continue;
@@ -270,21 +316,37 @@ pub fn reposition(app: &AppHandle) {
         };
         let native = monitor.scale_factor();
         let _ = window.set_zoom(crate::official_data::dock_zoom(native));
-        let dpr = crate::official_data::dock_dpr(native);
         let (dock_w, dock_h) =
             crate::official_data::dock_physical_size(monitor.size().width, native);
-        let (x, y) = dock_origin(
+        let dpr = crate::official_data::dock_dpr(native);
+        let (x, y) = dock_target(
             monitor.position().x,
             monitor.position().y,
             monitor.size().width as i32,
             monitor.size().height as i32,
             dock_w,
             dock_h,
+            dpr,
             at_top,
             (lift as f64 * dpr).round() as i32,
+            hidden,
         );
         let _ = window.set_position(PhysicalPosition::new(x, y));
         let _ = window.set_size(PhysicalSize::new(dock_w as u32, dock_h as u32));
+        if let Ok(hwnd) = window.hwnd() {
+            if hidden {
+                crate::win32::remove_dock_appbar(hwnd.0 as crate::win32::HWND);
+            } else {
+                crate::win32::set_dock_appbar(
+                    hwnd.0 as crate::win32::HWND,
+                    x,
+                    y,
+                    dock_w,
+                    dock_h,
+                    at_top,
+                );
+            }
+        }
     }
 }
 
@@ -312,8 +374,16 @@ pub fn sync(app: &AppHandle) {
     if let Some(main) = app.get_webview_window("main") {
         if main_docked {
             let _ = main.show();
+            if let Ok(hwnd) = main.hwnd() {
+                let at_top = crate::win32::DOCK_AT_TOP.load(std::sync::atomic::Ordering::SeqCst);
+                let hidden = crate::win32::DOCK_IS_HIDDEN.load(std::sync::atomic::Ordering::SeqCst);
+                crate::win32::sync_dock_appbar(hwnd.0 as crate::win32::HWND, !hidden, at_top);
+            }
         } else {
             let _ = main.hide();
+            if let Ok(hwnd) = main.hwnd() {
+                crate::win32::remove_dock_appbar(hwnd.0 as crate::win32::HWND);
+            }
             if active_label() == "main" {
                 if let Some(label) = desired.keys().next() {
                     set_active(label);
@@ -344,18 +414,36 @@ pub fn sync(app: &AppHandle) {
             let (dock_w, dock_h) = crate::official_data::dock_physical_size(display.width, native);
             let at_top = crate::win32::DOCK_AT_TOP.load(std::sync::atomic::Ordering::SeqCst);
             let lift = crate::win32::DOCK_LIFT.load(std::sync::atomic::Ordering::SeqCst);
-            let (x, y) = dock_origin(
+            let hidden = crate::win32::DOCK_IS_HIDDEN.load(std::sync::atomic::Ordering::SeqCst);
+            let dpr = crate::official_data::dock_dpr(native);
+            let (x, y) = dock_target(
                 display.x,
                 display.y,
                 display.width as i32,
                 display.height as i32,
                 dock_w,
                 dock_h,
+                dpr,
                 at_top,
-                (lift as f64 * crate::official_data::dock_dpr(native)).round() as i32,
+                (lift as f64 * dpr).round() as i32,
+                hidden,
             );
             let _ = window.set_position(PhysicalPosition::new(x, y));
             let _ = window.set_size(PhysicalSize::new(dock_w as u32, dock_h as u32));
+            if let Ok(hwnd) = window.hwnd() {
+                if hidden {
+                    crate::win32::remove_dock_appbar(hwnd.0 as crate::win32::HWND);
+                } else {
+                    crate::win32::set_dock_appbar(
+                        hwnd.0 as crate::win32::HWND,
+                        x,
+                        y,
+                        dock_w,
+                        dock_h,
+                        at_top,
+                    );
+                }
+            }
         } else if build_dock(app, &label, &display).is_none() {
             log::warn!("[dock:satellite] could not open a dock on {}", display.name);
         }
@@ -415,6 +503,23 @@ mod tests {
         assert_eq!(
             dock_origin(1920, -200, 2560, 1440, 1000, 92, true, 12),
             (2700, -188)
+        );
+    }
+
+    #[test]
+    fn autohide_keeps_only_the_hover_edge_on_screen() {
+        // Top: 4px at the top edge; bottom: 4px at the bottom edge.
+        assert_eq!(
+            dock_target(0, 0, 1920, 1080, 880, 92, 1.0, true, 0, true),
+            (520, -88)
+        );
+        assert_eq!(
+            dock_target(1920, 0, 1920, 1080, 880, 92, 1.0, false, 0, true),
+            (2440, 1076)
+        );
+        assert_eq!(
+            dock_target(0, 0, 1920, 1080, 880, 92, 1.0, false, 0, false),
+            (520, 988)
         );
     }
 

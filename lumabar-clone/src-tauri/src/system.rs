@@ -20,6 +20,48 @@ use std::time::{Duration, Instant};
 type BOOL = i32;
 type HANDLE = isize;
 type LSTATUS = i32;
+type HWND = isize;
+type HMONITOR = isize;
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct PHYSICAL_MONITOR {
+    handle: HANDLE,
+    description: [u16; 128],
+}
+
+impl Default for PHYSICAL_MONITOR {
+    fn default() -> Self {
+        Self {
+            handle: 0,
+            description: [0; 128],
+        }
+    }
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn GetForegroundWindow() -> HWND;
+    fn MonitorFromWindow(hwnd: HWND, flags: u32) -> HMONITOR;
+}
+
+#[link(name = "dxva2")]
+extern "system" {
+    fn GetNumberOfPhysicalMonitorsFromHMONITOR(hmonitor: HMONITOR, count: *mut u32) -> BOOL;
+    fn GetPhysicalMonitorsFromHMONITOR(
+        hmonitor: HMONITOR,
+        count: u32,
+        monitors: *mut PHYSICAL_MONITOR,
+    ) -> BOOL;
+    fn GetMonitorBrightness(
+        monitor: HANDLE,
+        minimum: *mut u32,
+        current: *mut u32,
+        maximum: *mut u32,
+    ) -> BOOL;
+    fn SetMonitorBrightness(monitor: HANDLE, brightness: u32) -> BOOL;
+    fn DestroyPhysicalMonitors(count: u32, monitors: *const PHYSICAL_MONITOR) -> BOOL;
+}
 
 #[repr(C)]
 #[derive(Default, Copy, Clone)]
@@ -290,6 +332,73 @@ fn query_brightness() -> Option<u32> {
         .map(|value| value.min(100))
 }
 
+fn with_external_monitor<T>(mut f: impl FnMut(HANDLE) -> Option<T>) -> Option<T> {
+    const MONITOR_DEFAULTTONEAREST: u32 = 2;
+    let monitor = unsafe { MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONEAREST) };
+    if monitor == 0 {
+        return None;
+    }
+    let mut count = 0u32;
+    if unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(monitor, &mut count) } == 0 || count == 0 {
+        return None;
+    }
+    let mut monitors = vec![PHYSICAL_MONITOR::default(); count as usize];
+    if unsafe { GetPhysicalMonitorsFromHMONITOR(monitor, count, monitors.as_mut_ptr()) } == 0 {
+        return None;
+    }
+    let mut result = None;
+    for physical in &monitors {
+        if physical.handle != 0 {
+            if let Some(value) = f(physical.handle) {
+                result = Some(value);
+                break;
+            }
+        }
+    }
+    unsafe {
+        DestroyPhysicalMonitors(count, monitors.as_ptr());
+    }
+    result
+}
+
+/// External monitors answer Dxva2 instead of the WMI class internal panels
+/// use. Returns `None` when the monitor rejects brightness control.
+fn external_brightness() -> Option<u32> {
+    with_external_monitor(|monitor| {
+        let mut minimum = 0u32;
+        let mut current = 0u32;
+        let mut maximum = 0u32;
+        if unsafe { GetMonitorBrightness(monitor, &mut minimum, &mut current, &mut maximum) } == 0
+            || maximum <= minimum
+        {
+            return None;
+        }
+        Some(
+            ((current.saturating_sub(minimum)) as u64 * 100 / (maximum - minimum) as u64).min(100)
+                as u32,
+        )
+    })
+}
+
+fn set_external_brightness(percent: u32) -> Option<u32> {
+    let percent = percent.min(100);
+    with_external_monitor(|monitor| {
+        let mut minimum = 0u32;
+        let mut current = 0u32;
+        let mut maximum = 0u32;
+        if unsafe { GetMonitorBrightness(monitor, &mut minimum, &mut current, &mut maximum) } == 0
+            || maximum <= minimum
+        {
+            return None;
+        }
+        let target = minimum + ((maximum - minimum) as u64 * percent as u64 / 100) as u32;
+        if unsafe { SetMonitorBrightness(monitor, target) } == 0 {
+            return None;
+        }
+        Some(percent)
+    })
+}
+
 pub fn brightness() -> Option<u32> {
     if let Ok(cache) = BRIGHTNESS_CACHE.lock() {
         if let Some((value, at)) = cache.as_ref() {
@@ -299,7 +408,7 @@ pub fn brightness() -> Option<u32> {
         }
     }
 
-    let value = query_brightness();
+    let value = query_brightness().or_else(external_brightness);
     if let Ok(mut cache) = BRIGHTNESS_CACHE.lock() {
         *cache = Some((value, Instant::now()));
     }
@@ -317,12 +426,15 @@ pub fn set_brightness(percent: u32) -> Option<u32> {
          Start-Sleep -Milliseconds 120; \
          Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness | Select-Object -First 1 -ExpandProperty CurrentBrightness"
     );
-    let output = run_powershell(&script)?;
-    let applied = String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .parse::<u32>()
-        .ok()
-        .map(|value| value.min(100));
+    let applied = match run_powershell(&script) {
+        Some(output) => String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .map(|value| value.min(100)),
+        None => None,
+    };
+    let applied = applied.or_else(|| set_external_brightness(percent));
     if let Ok(mut cache) = BRIGHTNESS_CACHE.lock() {
         *cache = Some((applied, Instant::now()));
     }

@@ -1,4 +1,4 @@
-# LumaBar 1.2.29 — functional reconstruction (lumabar-clone)
+# LumaBar 1.2.31 — functional reconstruction (lumabar-clone)
 
 A Windows 11 dock rebuilt from the forensic extraction of `lumabar-1.2.29-64-bit.msi`.
 
@@ -14,7 +14,7 @@ behind it.
 | :--- | :--- |
 | `dist/index.html`, `dist/assets/*.js`, `*.css` | Original Vite/React build recovered from the MSI |
 | SF Pro Display fonts, icons, vendor logos | Original bundle |
-| 236 Tauri command names | Recovered from `tauri-command-calls.json` |
+| 252 Tauri command names | Recovered from the 1.2.31 frontend bundle and routed by the backend |
 | Window layout, DWM thumbnails, click-through region | Reimplemented in `win32.rs` |
 
 The UI is the shipped product. See §4 for the remaining frontend edits and for
@@ -48,7 +48,7 @@ the absence instead of a plausible number.
 | `crypto.rs` | Binance `ticker/24hr` + `klines`, CoinGecko markets fallback | empty list (no fixed prices) |
 | `forex.rs` | open.er-api.com | `rate: null` + `error` |
 | `sysinfo_monitor.rs` | `sysinfo` CPU/RAM/disks, `Components` for thermals | `celsius: null` (never 42 °C) |
-| `system.rs` (brightness) | WMI `WmiMonitorBrightness`/`WmiMonitorBrightnessMethods` | `null`; the tile says the screen cannot be dimmed |
+| `system.rs` (brightness) | WMI `WmiMonitorBrightness`/`WmiMonitorBrightnessMethods`, then Dxva2 `Get/SetMonitorBrightness` for the foreground monitor | `null`; the tile says the screen cannot be dimmed |
 | `audio.rs` (outputs/sessions) | Core Audio endpoint enumeration, `IPolicyConfig`, `IAudioSessionManager2` | empty list |
 | `audio.rs` (microphone) | capture endpoint `IAudioEndpointVolume` | `null` |
 | `screen_time.rs` | foreground process sampler (1 s, idle > 5 min skipped), persisted per day/hour | zeros until the first sample |
@@ -63,6 +63,9 @@ the absence instead of a plausible number.
 | `github.rs` | GitHub REST/GraphQL with the user's token | `status: "not_configured"` / `"error"` |
 | `unsplash.rs` | Unsplash API with the user's key | `photos: []` + `error` |
 | `ai_usage.rs` | DeepSeek balance, OpenAI org usage | `rows: []` + explanatory `message` |
+| `ocr.rs` | `Windows.Media.Ocr` over the screenshot file, with the installed OCR language pack | rejected promise with the Windows OCR error |
+| `calendar.rs` | ICS feeds in `calendar_feeds.json`; sync writes the `ics` rows in `signals.db` | per-feed error; the last good rows stay until a successful sync |
+| `opencode.rs` | read-only SQLite `message`/`session_message` rows from the OpenCode CLI | `status: "missing"` / `"error"` |
 
 ### AI usage: user credentials only
 
@@ -73,8 +76,39 @@ message instead of invented token counts.
 ### Native settings that used to be constants
 
 `system.rs` implements the per-user startup `Run` entry, the battery-saver
-flag, the locale's 12/24-hour setting, WMI panel brightness and registered
-Windows alert sounds. `audio.rs` lists and switches real playback devices
+flag, the locale's 12/24-hour setting, WMI panel brightness, Dxva2 external
+monitor brightness and registered Windows alert sounds.
+
+### Screenshots, OCR, calendar and the app catalog
+
+- `capture_screenshot`/`capture_region`/`capture_window_at` save a PNG **and**
+  publish the same BGRA frame as `CF_DIB`, so the native toast's “copied to
+  clipboard” is true for Paint, Word and Teams, not only for file paste.
+- `ocr_copy_text` runs `Windows.Media.Ocr` locally over that PNG, joins the
+  recognized lines with CRLF and copies them as text. No image leaves the PC.
+  The worker initializes its own COM apartment before WinRT activation, so the
+  OCR command does not depend on the UI thread having done it.
+- `calendar_feeds` keeps ICS URLs in `calendar_feeds.json`. Add/remove/sync fetch
+  the feeds on a worker thread, unfold and parse `VEVENT`s, expand the next 120
+  days of daily/weekly/monthly/yearly recurrence, and replace the `ics` rows in
+  `signals.db`; the Calendar widget then reads them through `signals_events`.
+  Each feed owns the key prefix `ics:<feed-id>:`, so its rows are replaced
+  independently: a failed feed keeps its last good events while the other feeds
+  still update, and removing a feed deletes only that feed's rows.
+- `warm_app_catalog`/`get_app_catalog` add Store/MSIX apps from
+  `Get-StartApps`, with the real `shell:AppsFolder\<AppUserModelID>` path, so
+  Calculator, Photos or Settings appear next to classic Start Menu apps.
+- `file_index::init` watches each fixed drive with
+  `ReadDirectoryChangesW`; changes debounce into a rebuild, so Search sees a
+  file created after the first scan. The initial full walk and exclusions are
+  unchanged.
+- `windows_attention` now registers an out-of-context
+  `SetWinEventHook(EVENT_SYSTEM_ALERT)` and emits `window-attention`, instead
+  of returning a permanent null; `appmenu_placement` echoes the real bar-top
+  placement request instead of a silent null.
+- `installer_stub_programs` maps a dropped `\installer\{GUID}\` bootstrap to
+  the installed Start Menu shortcut with the same executable name; unmatched
+  paths are omitted rather than guessed. `audio.rs` lists and switches real playback devices
 (`IPolicyConfig`), lists per-application sessions with their real volume and
 mute state, and mutes the capture endpoint. The main process also emits
 `audio-changed`, `audio-devices-changed`, `mic-changed` and
@@ -155,8 +189,8 @@ the opposite direction of the original's credential harvesting.
 
 ```bash
 cd lumabar-clone/src-tauri
-python ../scripts/forensics/command_parity.py   # 247/247 commands routed
-python ../scripts/forensics/stub_report.py      # 63 declared silent empties, exact
+python ../scripts/forensics/command_parity.py   # 252/252 commands routed
+python ../scripts/forensics/stub_report.py      # 39 declared silent empties, exact
 cargo test          # unit + integration tests (no_mocks, bundle_patches, command_parity, stub_budget)
 cargo tauri build   # MSI + NSIS installers
 ```
@@ -209,7 +243,11 @@ lumabar-clone/
     │   ├── media.rs       # GSMTC session + media keys
     │   ├── voice.rs       # winmm microphone capture
     │   ├── network.rs     # Wi-Fi / Ethernet / Bluetooth
-    │   ├── commands.rs    # IPC dispatcher (236 commands)
+    │   ├── commands.rs    # IPC dispatcher (252 commands)
+    │   ├── oauth.rs       # Google loopback OAuth, token exchange and refresh
+    │   ├── gmail.rs       # Gmail session, unread/list, starred tab
+    │   ├── outlook.rs     # Microsoft device-code OAuth, unread/list, Flagged tab
+    │   ├── search_console.rs # sites, analytics and URL inspection
     │   ├── win32.rs       # window management, icons, DWM, click-through
     │   ├── secret.rs      # DPAPI for this app's settings
     │   └── ...
@@ -226,6 +264,24 @@ lumabar-clone/
   IPC payloads and the temperature widget. GDI captures of the transparent
   windows were discarded because they showed the desktop behind them; no valid
   before/after screenshots exist.
+- **AppBar/multi-monitor is not at parity.** The native `ABM_NEW`,
+  `ABM_QUERYPOS`, `ABM_SETPOS` and `ABM_REMOVE` path, per-monitor satellite
+  recreation, auto-hide peek and fullscreen removal are implemented and their
+  geometry is unit-tested. The verification machine exposes only one monitor
+  (`\\.\DISPLAY1`, 1536x864), so two-monitor reservation and shell-level
+  behavior were not observed. The live taskbar tests remain ignored on purpose.
+- **OAuth is not at parity either.** The loopback/device-code flows, token
+  exchange/refresh, DPAPI storage and the frontend payload shapes are implemented
+  and unit-tested, but no real Google or Microsoft account was connected in this
+  build. Gmail and Search Console need the user's Google desktop client; Outlook
+  needs the Azure public client and tenant described above. Do not treat a
+  successful compile/test as proof of a live provider flow.
+- **OCR, calendar feeds, UWP catalog, external brightness, the file watcher and
+  window attention are compiled and unit-tested, not exercised against a live
+  second monitor, a signed-in feed, an OCR language pack or an app that flashes
+  its taskbar button in this session.** The calendar parser has fixture tests
+  for folding, dates and weekly recurrence; OCR rejects a missing file before
+  COM starts; the capture test verifies that the clipboard write succeeds.
 - The eight `widget:<id>` popovers render the gallery component at their tile
   size. 1.2.30 computes fixed sizes natively (`tT`), and `bundle_patches.rs`
   checks that table; the patch script does not rewrite it.
@@ -242,7 +298,8 @@ lumabar-clone/
   `set_radio_state` (needs administrator rights; Wi-Fi/Bluetooth state is
   readable but not switchable), `nightlight`/`hotspot` toggles (no stable
   public API), `screen_time_set_sites` (only foreground apps are measured, not
-  browser URLs), `signals_*` (no journal is written), and `tray_icons`
+  browser URLs), the remote revenue/service/social/X/DataFast providers
+  (they need the user's own API keys or OAuth client), and `tray_icons`
   on Windows 11 builds that draw the tray as a XAML island (`SystemTray_Main`,
   measured on 10.0.26300): there is no `ToolbarWindow32` to read, so the tray
   row stays empty instead of showing invented icons. The classic reader in
@@ -261,6 +318,19 @@ lumabar-clone/
 - Account integrations (Gmail, Outlook, X, Search Console, Linear, Supabase,
   revenue providers) need the user's own OAuth credentials. Until connected
   they return `not_configured` and never sample figures.
+  - **Gmail**: create a Google Cloud project, enable the Gmail API, configure
+    an External/Testing OAuth consent screen and a **Desktop app** client. Paste
+    the client ID and secret in Settings > Gmail. Sign-in uses a dynamic
+    loopback (`127.0.0.1`), and tokens are DPAPI-protected in this app's
+    `settings.dat`; the client secret is never sent back to the frontend.
+  - **Search Console**: in the same Google Cloud project enable the Search
+    Console API and create a Desktop app client. Paste its client ID and secret
+    in Settings > Search Console. Scope: `webmasters.readonly`.
+  - **Outlook**: register an Azure application as a public client with
+    delegated `Mail.Read` and `offline_access`, then set
+    `LUMABAR_OUTLOOK_CLIENT_ID` (or `OUTLOOK_CLIENT_ID`) and
+    `LUMABAR_OUTLOOK_TENANT`. Sign-in uses the device-code flow; no client
+    secret is stored or required.
 - `storage_top_items`/`storage_scan_cached` now scan the drive for real, but
   under a six-second budget. A very large or busy drive can report
   `truncated: true`; the widget labels that as a partial scan instead of

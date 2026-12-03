@@ -111,7 +111,7 @@ pub fn add(payload: &Value) -> Value {
     json!({ "ok": true, "added": added })
 }
 
-pub fn sync(payload: &Value) -> Value {
+fn replace_events(payload: &Value, prefix: Option<&str>) -> Value {
     let source = payload
         .get("source")
         .and_then(Value::as_str)
@@ -123,8 +123,17 @@ pub fn sync(payload: &Value) -> Value {
         .unwrap_or_default();
     let added = with_conn(|conn| {
         let tx = conn.transaction().ok()?;
-        tx.execute("DELETE FROM events WHERE source = ?1", params![source])
-            .ok()?;
+        match prefix {
+            Some(prefix) => tx
+                .execute(
+                    "DELETE FROM events WHERE source = ?1 AND key LIKE ?2",
+                    params![source, format!("{}%", prefix)],
+                )
+                .ok()?,
+            None => tx
+                .execute("DELETE FROM events WHERE source = ?1", params![source])
+                .ok()?,
+        };
         let mut added = 0;
         for event in &events {
             if insert_event(&tx, source, event) {
@@ -136,6 +145,21 @@ pub fn sync(payload: &Value) -> Value {
     })
     .unwrap_or(0);
     json!({ "ok": true, "added": added })
+}
+
+pub fn sync(payload: &Value) -> Value {
+    replace_events(payload, None)
+}
+
+/// Replace only the rows owned by one feed. Calendar sync uses a key prefix
+/// (`ics:<feed-id>:`) so a failed feed keeps its last good events while the
+/// other feeds still update and a removed feed can delete just its own rows.
+pub fn replace_feed(payload: &Value) -> Value {
+    let prefix = payload.get("prefix").and_then(Value::as_str).unwrap_or("");
+    if prefix.is_empty() {
+        return sync(payload);
+    }
+    replace_events(payload, Some(prefix))
 }
 
 pub fn events(payload: &Value) -> Value {

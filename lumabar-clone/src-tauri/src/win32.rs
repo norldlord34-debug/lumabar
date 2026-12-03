@@ -1,9 +1,10 @@
 use base64::Engine;
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 pub type HWND = isize;
 pub type BOOL = i32;
@@ -65,6 +66,8 @@ pub static DOCK_SMART_HIDE: AtomicBool = AtomicBool::new(false);
 pub static DOCK_LIFT: AtomicI32 = AtomicI32::new(0);
 pub static DOCK_IS_HIDDEN: AtomicBool = AtomicBool::new(false);
 pub static CAPTURE_EXCLUDED: AtomicBool = AtomicBool::new(false);
+static ATTENTION_APP: OnceLock<tauri::AppHandle> = OnceLock::new();
+static ATTENTION_HWNDS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 
 const SW_HIDE: i32 = 0;
 const SW_SHOWNOACTIVATE: i32 = 4;
@@ -76,6 +79,14 @@ const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
 const ABM_GETSTATE: u32 = 0x0000_0004;
 const ABM_SETSTATE: u32 = 0x0000_000A;
 const ABS_AUTOHIDE: isize = 0x0000_0001;
+// Shell AppBar protocol. Registering the dock reserves its strip in the
+// monitor work area, which is what keeps maximized windows from covering it.
+const ABM_NEW: u32 = 0x0000_0000;
+const ABM_REMOVE: u32 = 0x0000_0001;
+const ABM_QUERYPOS: u32 = 0x0000_0002;
+const ABM_SETPOS: u32 = 0x0000_0003;
+const ABE_TOP: u32 = 0x0000_0001;
+const ABE_BOTTOM: u32 = 0x0000_0003;
 
 const SW_RESTORE: i32 = 9;
 const SW_MINIMIZE: i32 = 6;
@@ -196,6 +207,13 @@ pub struct RECT {
     pub top: i32,
     pub right: i32,
     pub bottom: i32,
+}
+
+#[repr(C)]
+#[derive(Default, Copy, Clone)]
+pub struct SIZE {
+    pub cx: i32,
+    pub cy: i32,
 }
 
 #[repr(C)]
@@ -352,6 +370,7 @@ pub const DWM_TNP_SOURCECLIENTAREAONLY: u32 = 0x00000010;
 
 pub const CF_UNICODETEXT: u32 = 13;
 pub const CF_HDROP: u32 = 15;
+pub const CF_DIB: u32 = 8;
 pub const GMEM_MOVEABLE: u32 = 0x0002;
 pub const SM_CXSCREEN: i32 = 0;
 pub const SM_CYSCREEN: i32 = 1;
@@ -407,6 +426,7 @@ extern "system" {
         cy: i32,
         uFlags: u32,
     ) -> BOOL;
+    fn RegisterWindowMessageW(lpString: *const u16) -> u32;
     fn GetWindowTextW(hWnd: HWND, lpString: *mut u16, nMaxCount: i32) -> i32;
     fn PostMessageW(hWnd: HWND, Msg: u32, wParam: usize, lParam: isize) -> BOOL;
     fn EnumWindows(lpEnumFunc: WNDENUMPROC, lParam: isize) -> BOOL;
@@ -469,6 +489,18 @@ extern "system" {
         current_topology_id: *mut u32,
     ) -> i32;
     fn DisplayConfigGetDeviceInfo(request_packet: *mut DISPLAYCONFIG_DEVICE_INFO_HEADER) -> i32;
+    fn SetWinEventHook(
+        eventMin: u32,
+        eventMax: u32,
+        hmodWinEventProc: isize,
+        pfnWinEventProc: Option<
+            unsafe extern "system" fn(isize, u32, isize, i32, i32, u32, u32) -> (),
+        >,
+        idProcess: u32,
+        idThread: u32,
+        dwFlags: u32,
+    ) -> isize;
+    fn UnhookWinEvent(hWinEventHook: isize) -> BOOL;
 }
 
 #[link(name = "gdi32")]
@@ -617,6 +649,8 @@ extern "system" {
         hThumbnailId: HANDLE,
         ptnProperties: *const DWM_THUMBNAIL_PROPERTIES,
     ) -> i32;
+    fn DwmQueryThumbnailSourceSize(hThumbnailId: HANDLE, pSize: *mut SIZE) -> i32;
+    fn DwmFlush() -> i32;
     fn DwmUnregisterThumbnail(hThumbnailId: HANDLE) -> i32;
 }
 
@@ -649,6 +683,86 @@ pub fn to_wide(s: &str) -> Vec<u16> {
 
 pub fn get_foreground_window() -> HWND {
     unsafe { GetForegroundWindow() }
+}
+
+/// The native shell emits `EVENT_SYSTEM_ALERT` when a window asks for
+/// attention (a taskbar flash). Keeping the hook out of process and forwarding
+/// only the window handle is what fills the dock badge; no content is read.
+pub fn attention_windows() -> Vec<isize> {
+    ATTENTION_HWNDS
+        .lock()
+        .map(|list| list.clone())
+        .unwrap_or_default()
+}
+
+unsafe extern "system" fn attention_callback(
+    _hook: isize,
+    _event: u32,
+    hwnd: isize,
+    _id_object: i32,
+    _id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if hwnd == 0 {
+        return;
+    }
+    let mut list = match ATTENTION_HWNDS.lock() {
+        Ok(list) => list,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if !list.contains(&hwnd) {
+        list.push(hwnd);
+    }
+    if list.len() > 32 {
+        let drop = list.len() - 32;
+        list.drain(0..drop);
+    }
+    if let Some(app) = ATTENTION_APP.get() {
+        use tauri::Emitter;
+        let _ = app.emit("window-attention", list.clone());
+    }
+}
+
+pub fn start_attention_watcher(app: tauri::AppHandle) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, GetMessageW, TranslateMessage, MSG,
+    };
+
+    const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
+    const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
+    const EVENT_SYSTEM_ALERT: u32 = 0x0002;
+    let _ = ATTENTION_APP.set(app);
+    std::thread::spawn(|| {
+        let hook = unsafe {
+            SetWinEventHook(
+                EVENT_SYSTEM_ALERT,
+                EVENT_SYSTEM_ALERT,
+                0,
+                Some(attention_callback),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+        if hook == 0 {
+            return;
+        }
+        let mut message = MSG::default();
+        loop {
+            let result = unsafe { GetMessageW(&mut message, None, 0, 0) };
+            if result.0 <= 0 {
+                break;
+            }
+            unsafe {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+        unsafe {
+            let _ = UnhookWinEvent(hook);
+        }
+    });
 }
 
 pub fn is_left_mouse_down() -> bool {
@@ -1080,9 +1194,8 @@ pub fn update_dock_window_region(hwnd: HWND, headroom: i32, open: bool, dock_at_
                     // smaller dock sizes. Never let it hide the bar itself:
                     // keep at least half of the window in the region.
                     let minimum_visible = (height / 2).max(10);
-                    let clamped_headroom = headroom
-                        .min(height.saturating_sub(minimum_visible))
-                        .max(0);
+                    let clamped_headroom =
+                        headroom.min(height.saturating_sub(minimum_visible)).max(0);
                     let (y_top, y_bottom) = if !dock_at_top {
                         // Dock at bottom: dock pill occupies [headroom..height]
                         (clamped_headroom, height)
@@ -1451,7 +1564,7 @@ pub fn process_application_id(pid: u32) -> Option<String> {
     }
 }
 
-struct ComInitGuard {
+pub(crate) struct ComInitGuard {
     need_uninit: bool,
 }
 
@@ -1465,7 +1578,7 @@ impl Drop for ComInitGuard {
     }
 }
 
-fn ensure_com() -> ComInitGuard {
+pub(crate) fn ensure_com() -> ComInitGuard {
     const COINIT_APARTMENTTHREADED: u32 = 0x2;
     const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
     let hr = unsafe {
@@ -2433,15 +2546,40 @@ pub fn register_dwm_thumbnail(dest: HWND, src: HWND, dest_rect: RECT) -> Option<
     let mut thumb_id: HANDLE = 0;
     let res = unsafe { DwmRegisterThumbnail(dest, src, &mut thumb_id) };
     if res == 0 && thumb_id != 0 {
+        // DWM stretches the live preview to `rc_destination`. Querying the
+        // source size lets the preview keep the window's aspect ratio inside the
+        // dock tile instead of squashing it to the tile's shape.
+        let mut source_size = SIZE::default();
+        let mut destination = dest_rect;
+        if unsafe { DwmQueryThumbnailSourceSize(thumb_id, &mut source_size) } == 0
+            && source_size.cx > 0
+            && source_size.cy > 0
+        {
+            let dest_w = (dest_rect.right - dest_rect.left).max(1);
+            let dest_h = (dest_rect.bottom - dest_rect.top).max(1);
+            let scale =
+                (dest_w as f64 / source_size.cx as f64).min(dest_h as f64 / source_size.cy as f64);
+            let fit_w = (source_size.cx as f64 * scale).round() as i32;
+            let fit_h = (source_size.cy as f64 * scale).round() as i32;
+            let left = dest_rect.left + (dest_w - fit_w) / 2;
+            let top = dest_rect.top + (dest_h - fit_h) / 2;
+            destination = RECT {
+                left,
+                top,
+                right: left + fit_w,
+                bottom: top + fit_h,
+            };
+        }
         let props = DWM_THUMBNAIL_PROPERTIES {
             dw_flags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY,
-            rc_destination: dest_rect,
+            rc_destination: destination,
             rc_source: RECT::default(),
             opacity: 255,
             f_visible: 1,
             f_source_client_area_only: 0,
         };
         let _ = unsafe { DwmUpdateThumbnailProperties(thumb_id, &props) };
+        let _ = unsafe { DwmFlush() };
         if let Ok(mut list) = ACTIVE_THUMBNAILS.lock() {
             list.push(thumb_id);
         }
@@ -2700,7 +2838,13 @@ pub fn capture_and_save_rect(
     width: i32,
     height: i32,
 ) -> Option<(String, i32, i32)> {
-    let bytes = capture_screen_area(x, y, width, height)?;
+    let (left, top, w, h) = clip_to_screen(x, y, width, height)?;
+    let bgra = capture_bgra_rect(left, top, w, h)?;
+    let bytes = bgra_to_png(&bgra, w, h)?;
+    // The native screenshot toast says the image is on the clipboard, so the
+    // saved PNG and the clipboard DIB must come from the same frame. A
+    // clipboard failure does not discard the saved file.
+    let _ = copy_bgra_to_clipboard(&bgra, w, h);
     let app_data = std::env::var("APPDATA")
         .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().to_string());
     let captures_dir = PathBuf::from(app_data).join("lumabar").join("captures");
@@ -2712,10 +2856,76 @@ pub fn capture_and_save_rect(
     let filename = format!("capture_{}.png", now_ts);
     let path = captures_dir.join(filename);
     if std::fs::write(&path, &bytes).is_ok() {
-        Some((path.to_string_lossy().to_string(), width, height))
+        Some((path.to_string_lossy().to_string(), w, h))
     } else {
         None
     }
+}
+
+/// Publish a BGRA frame as `CF_DIB` so Ctrl+V in Paint, Teams, Word or the
+/// Snipping Tool pastes the screenshot itself. The DIB is bottom-up because
+/// most clipboard consumers still expect a positive `biHeight`.
+pub fn copy_bgra_to_clipboard(bgra: &[u8], width: i32, height: i32) -> bool {
+    if width <= 0 || height <= 0 || bgra.len() < (width * height * 4) as usize {
+        return false;
+    }
+    let header_size = std::mem::size_of::<BITMAPINFOHEADER>();
+    let pixels_size = (width as usize) * (height as usize) * 4;
+    let total = header_size + pixels_size;
+    unsafe {
+        if OpenClipboard(0) == 0 {
+            return false;
+        }
+        EmptyClipboard();
+        let h_mem = GlobalAlloc(GMEM_MOVEABLE, total);
+        if h_mem == 0 {
+            CloseClipboard();
+            return false;
+        }
+        let ptr = GlobalLock(h_mem) as *mut u8;
+        if ptr.is_null() {
+            GlobalFree(h_mem);
+            CloseClipboard();
+            return false;
+        }
+        let header = BITMAPINFOHEADER {
+            bi_size: header_size as u32,
+            bi_width: width,
+            bi_height: height,
+            bi_planes: 1,
+            bi_bit_count: 32,
+            bi_compression: BI_RGB,
+            bi_size_image: pixels_size as u32,
+            bi_x_pels_per_meter: 0,
+            bi_y_pels_per_meter: 0,
+            bi_clr_used: 0,
+            bi_clr_important: 0,
+        };
+        std::ptr::copy_nonoverlapping(
+            &header as *const BITMAPINFOHEADER as *const u8,
+            ptr,
+            header_size,
+        );
+        let source = std::slice::from_raw_parts(bgra.as_ptr(), pixels_size);
+        let out = std::slice::from_raw_parts_mut(ptr.add(header_size), pixels_size);
+        for row in 0..height as usize {
+            let source_row = (height as usize - 1 - row) * width as usize * 4;
+            let target_row = row * width as usize * 4;
+            out[target_row..target_row + width as usize * 4]
+                .copy_from_slice(&source[source_row..source_row + width as usize * 4]);
+        }
+        for alpha in (3..pixels_size).step_by(4) {
+            out[alpha] = 255;
+        }
+        GlobalUnlock(h_mem);
+        if SetClipboardData(CF_DIB, h_mem) == 0 {
+            GlobalFree(h_mem);
+            CloseClipboard();
+            return false;
+        }
+        CloseClipboard();
+    }
+    true
 }
 
 pub fn get_screen_bounds() -> (i32, i32, i32, i32) {
@@ -2889,6 +3099,12 @@ pub fn get_app_catalog() -> serde_json::Value {
         collect_start_menu_apps(&p, 0, &mut apps, &mut seen);
     }
 
+    // Start Menu shortcuts only cover classic desktop apps. Store/MSIX apps
+    // (Calculator, Photos, Settings, …) are registered with the shell but do
+    // not always have a .lnk; `Get-StartApps` is the same catalog Explorer
+    // uses and returns their real AppUserModelID so they can be launched.
+    collect_store_apps(&mut apps, &mut seen);
+
     for (name, path) in [
         ("File Explorer", "C:\\Windows\\explorer.exe"),
         ("Notepad", "C:\\Windows\\System32\\notepad.exe"),
@@ -2958,6 +3174,153 @@ pub fn get_app_catalog() -> serde_json::Value {
         *guard = Some(catalog.clone());
     }
     catalog
+}
+
+fn collect_store_apps(
+    apps: &mut Vec<serde_json::Value>,
+    seen: &mut std::collections::HashSet<String>,
+) {
+    use std::os::windows::process::CommandExt;
+
+    let output = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            "Get-StartApps | Select-Object Name,AppID | ConvertTo-Json -Compress",
+        ])
+        .creation_flags(0x0800_0000)
+        .output();
+    let Ok(output) = output else {
+        return;
+    };
+    if !output.status.success() {
+        return;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let text = text.trim();
+    if text.is_empty() {
+        return;
+    }
+    let parsed: serde_json::Value = match serde_json::from_str(text) {
+        Ok(value) => value,
+        Err(_) => return,
+    };
+    let rows = parsed.as_array().cloned().unwrap_or_else(|| vec![parsed]);
+    for row in rows {
+        if apps.len() >= 160 {
+            break;
+        }
+        let name = row
+            .get("Name")
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        let app_id = row
+            .get("AppID")
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if name.is_empty() || app_id.is_empty() {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if lower.contains("uninstall") || lower.contains("readme") {
+            continue;
+        }
+        if !seen.insert(lower) {
+            continue;
+        }
+        let path = format!("shell:AppsFolder\\{app_id}");
+        apps.push(serde_json::json!({
+            "name": name,
+            "path": path,
+            "shortcut": serde_json::Value::Null,
+            "args": serde_json::Value::Null,
+            "appId": app_id,
+            "iconDataUrl": serde_json::Value::Null
+        }));
+    }
+}
+
+/// Installers run their bootstrap from a temporary `\installer\{GUID}\` folder.
+/// When that temp executable is dropped on the dock, map it to the installed
+/// shortcut with the same executable name so the dock pins the real app instead
+/// of a path that disappears when the installer closes. Unmatched paths are
+/// omitted rather than guessed.
+pub fn installer_stub_programs(stubs: &[String]) -> serde_json::Value {
+    if stubs.is_empty() {
+        return serde_json::json!({});
+    }
+    let mut installed: HashMap<String, String> = HashMap::new();
+    let mut menus = Vec::new();
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        menus.push(
+            PathBuf::from(appdata)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs"),
+        );
+    }
+    if let Ok(progdata) = std::env::var("ProgramData") {
+        menus.push(
+            PathBuf::from(progdata)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs"),
+        );
+    }
+    for menu in menus {
+        collect_shortcut_targets(&menu, 0, &mut installed);
+    }
+    let mut mapped = serde_json::Map::new();
+    for stub in stubs {
+        let stem = std::path::Path::new(stub)
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if stem.is_empty() {
+            continue;
+        }
+        if let Some(target) = installed.get(&stem) {
+            mapped.insert(stub.clone(), serde_json::json!(target));
+        }
+    }
+    serde_json::Value::Object(mapped)
+}
+
+fn collect_shortcut_targets(dir: &std::path::Path, depth: u8, out: &mut HashMap<String, String>) {
+    if depth > 3 || out.len() >= 300 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_shortcut_targets(&path, depth + 1, out);
+            continue;
+        }
+        if path.extension().and_then(|value| value.to_str()) != Some("lnk") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        let Some((target, _)) = resolve_shortcut(&path.to_string_lossy()) else {
+            continue;
+        };
+        if !std::path::Path::new(&target).exists() {
+            continue;
+        }
+        out.entry(stem.to_ascii_lowercase()).or_insert(target);
+    }
 }
 
 pub fn set_clipboard_text(text: &str) -> bool {
@@ -3248,6 +3611,179 @@ fn appbar_set_state(state: isize) {
     }
 }
 
+/// Dock HWNDs currently registered as shell AppBars. Keeping this registry
+/// lets us update a reservation in place and guarantees that a hidden or
+/// destroyed dock does not leave a dead strip reserved on the desktop.
+static APPBAR_DOCKS: Mutex<Option<HashMap<isize, u32>>> = Mutex::new(None);
+
+fn appbar_registry() -> std::sync::MutexGuard<'static, Option<HashMap<isize, u32>>> {
+    match APPBAR_DOCKS.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// Registers or updates the dock's AppBar reservation on its own monitor.
+/// `x/y/w/h` are physical screen coordinates. Returns `true` when the shell
+/// accepted the position. A failure is non-fatal: the dock still works as a
+/// floating window, it simply does not reserve work area.
+pub fn set_dock_appbar(hwnd: HWND, x: i32, y: i32, width: i32, height: i32, at_top: bool) -> bool {
+    if hwnd == 0 || width <= 0 || height <= 0 {
+        return false;
+    }
+    let (edge, rect) = dock_appbar_geometry(x, y, width, height, at_top);
+
+    let mut registry = appbar_registry();
+    let registered = registry
+        .as_ref()
+        .map(|map| map.contains_key(&hwnd))
+        .unwrap_or(false);
+
+    let mut newly_added = false;
+    if !registered {
+        let mut add = APPBARDATA::new();
+        add.hwnd = hwnd;
+        add.callback_message = appbar_callback_message();
+        add.edge = edge;
+        add.rect = rect;
+        let added = unsafe { SHAppBarMessage(ABM_NEW, &mut add) != 0 };
+        // Some shells return FALSE when the same HWND is already registered.
+        // Continue with SETPOS in that case; the reservation is still valid.
+        if !added && !registered {
+            log::warn!("[dock:appbar] ABM_NEW failed for hwnd={}", hwnd);
+        }
+        newly_added = added;
+    }
+
+    let mut query = APPBARDATA::new();
+    query.hwnd = hwnd;
+    query.edge = edge;
+    query.rect = rect;
+    let queried = unsafe { SHAppBarMessage(ABM_QUERYPOS, &mut query) != 0 };
+    if !queried {
+        log::warn!("[dock:appbar] ABM_QUERYPOS failed for hwnd={}", hwnd);
+    }
+
+    let mut set = APPBARDATA::new();
+    set.hwnd = hwnd;
+    set.edge = edge;
+    // `ABM_QUERYPOS` may trim against another AppBar/taskbar. Use its answer
+    // when available, but never let it collapse the dock to an empty strip.
+    set.rect =
+        if queried && query.rect.right > query.rect.left && query.rect.bottom > query.rect.top {
+            query.rect
+        } else {
+            rect
+        };
+    let positioned = unsafe { SHAppBarMessage(ABM_SETPOS, &mut set) != 0 };
+    if !positioned {
+        log::warn!("[dock:appbar] ABM_SETPOS failed for hwnd={}", hwnd);
+        if newly_added {
+            let mut remove = APPBARDATA::new();
+            remove.hwnd = hwnd;
+            unsafe {
+                SHAppBarMessage(ABM_REMOVE, &mut remove);
+            }
+        }
+        return false;
+    }
+
+    registry.get_or_insert_with(HashMap::new).insert(hwnd, edge);
+    drop(registry);
+
+    if set.rect.left != rect.left
+        || set.rect.top != rect.top
+        || set.rect.right != rect.right
+        || set.rect.bottom != rect.bottom
+    {
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                0,
+                set.rect.left,
+                set.rect.top,
+                set.rect.right.saturating_sub(set.rect.left),
+                set.rect.bottom.saturating_sub(set.rect.top),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+    true
+}
+
+fn appbar_callback_message() -> u32 {
+    static MESSAGE: OnceLock<u32> = OnceLock::new();
+    *MESSAGE.get_or_init(|| unsafe {
+        let name = to_wide("LumabarAppBar");
+        let id = RegisterWindowMessageW(name.as_ptr());
+        if id == 0 {
+            0x8001
+        } else {
+            id
+        }
+    })
+}
+
+fn dock_appbar_geometry(x: i32, y: i32, width: i32, height: i32, at_top: bool) -> (u32, RECT) {
+    (
+        if at_top { ABE_TOP } else { ABE_BOTTOM },
+        RECT {
+            left: x,
+            top: y,
+            right: x.saturating_add(width),
+            bottom: y.saturating_add(height),
+        },
+    )
+}
+
+/// Removes one dock's shell reservation. Safe to call for unregistered HWNDs.
+pub fn remove_dock_appbar(hwnd: HWND) {
+    if hwnd == 0 {
+        return;
+    }
+    let mut registry = appbar_registry();
+    let was_registered = registry
+        .as_mut()
+        .map(|map| map.remove(&hwnd).is_some())
+        .unwrap_or(false);
+    if !was_registered {
+        return;
+    }
+    let mut data = APPBARDATA::new();
+    data.hwnd = hwnd;
+    unsafe {
+        SHAppBarMessage(ABM_REMOVE, &mut data);
+    }
+}
+
+/// Removes every reservation owned by this process. Called when the app exits
+/// and before restoring the taskbar; a stale AppBar leaves a dead work-area
+/// strip until the shell restarts.
+pub fn remove_all_dock_appbars() {
+    let hwnds: Vec<HWND> = {
+        let registry = appbar_registry();
+        registry
+            .as_ref()
+            .map(|map| map.keys().copied().collect())
+            .unwrap_or_default()
+    };
+    for hwnd in hwnds {
+        remove_dock_appbar(hwnd);
+    }
+}
+
+/// Update or remove the reservation from the current native window rect.
+pub fn sync_dock_appbar(hwnd: HWND, visible: bool, at_top: bool) -> bool {
+    if !visible {
+        remove_dock_appbar(hwnd);
+        return false;
+    }
+    match window_rect(hwnd) {
+        Some((x, y, w, h)) => set_dock_appbar(hwnd, x, y, w, h, at_top),
+        None => false,
+    }
+}
+
 struct TaskbarSnapshot {
     abs_state: isize,
     visible: Vec<(HWND, bool)>,
@@ -3327,6 +3863,7 @@ pub struct TaskbarGuard;
 
 impl Drop for TaskbarGuard {
     fn drop(&mut self) {
+        remove_all_dock_appbars();
         restore_taskbar();
     }
 }
@@ -3675,6 +4212,11 @@ mod tests {
         assert!(register_dwm_thumbnail(0, 0, RECT::default()).is_none());
         clear_all_dwm_thumbnails();
         unregister_dwm_thumbnail(0);
+    }
+
+    #[test]
+    fn installer_stub_without_paths_is_empty() {
+        assert_eq!(installer_stub_programs(&[]), serde_json::json!({}));
     }
 
     #[test]
@@ -4242,5 +4784,37 @@ mod removable_drive_tests {
     #[ignore = "live probe: lists drives on the current machine"]
     fn live_removable_drives() {
         println!("removable drives: {:?}", removable_drive_letters());
+    }
+}
+
+#[cfg(test)]
+mod appbar_geometry_tests {
+    use super::*;
+
+    #[test]
+    fn top_dock_reserves_the_top_edge_with_the_window_rect() {
+        let (edge, rect) = dock_appbar_geometry(-1920, 0, 1920, 64, true);
+        assert_eq!(edge, ABE_TOP);
+        assert_eq!(
+            (rect.left, rect.top, rect.right, rect.bottom),
+            (-1920, 0, 0, 64)
+        );
+    }
+
+    #[test]
+    fn bottom_dock_reserves_the_bottom_edge_with_the_window_rect() {
+        let (edge, rect) = dock_appbar_geometry(1920, 1016, 1920, 64, false);
+        assert_eq!(edge, ABE_BOTTOM);
+        assert_eq!(
+            (rect.left, rect.top, rect.right, rect.bottom),
+            (1920, 1016, 3840, 1080)
+        );
+    }
+
+    #[test]
+    fn zero_or_negative_dock_size_is_rejected_before_shell_calls() {
+        assert!(!set_dock_appbar(1, 0, 0, 0, 64, false));
+        assert!(!set_dock_appbar(1, 0, 0, 1920, -1, false));
+        assert!(!set_dock_appbar(0, 0, 0, 1920, 64, true));
     }
 }

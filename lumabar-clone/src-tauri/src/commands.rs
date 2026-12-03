@@ -1,7 +1,8 @@
 use crate::{
-    ai_usage, claude_local, crypto, file_index, forex, github, journal, jump_list, leetcode, media,
-    network, overlay, radios, satellite, screen_time, settings, stocks, storage_scan,
-    sysinfo_monitor, system, taskbar_badges, tray_bar, unsplash, voice, weather, whatsapp, win32,
+    ai_usage, calendar, claude_local, crypto, file_index, forex, github, gmail, journal, jump_list,
+    leetcode, media, network, ocr, opencode, outlook, overlay, radios, satellite, screen_time,
+    search_console, settings, stocks, storage_scan, sysinfo_monitor, system, taskbar_badges,
+    tray_bar, unsplash, voice, weather, whatsapp, win32,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -48,6 +49,96 @@ pub static CAPTURE_MODE_STATE: Mutex<Option<String>> = Mutex::new(None);
 
 static BADGE_WATCH: AtomicBool = AtomicBool::new(false);
 static BADGE_WATCH_STARTED: Once = Once::new();
+
+/// Commands that may wait on a browser or a remote provider. The custom IPC
+/// handler dispatches these to a worker thread so the WebView's event loop is
+/// never blocked by OAuth or an HTTP timeout.
+pub fn is_oauth_command(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "gmail_get_session"
+            | "gmail_sign_out"
+            | "gmail_cancel_sign_in"
+            | "gmail_set_config"
+            | "gmail_get_config"
+            | "gmail_sign_in"
+            | "gmail_get_unread"
+            | "gmail_list"
+            | "outlook_get_session"
+            | "outlook_sign_out"
+            | "outlook_device_start"
+            | "outlook_device_poll"
+            | "outlook_get_unread"
+            | "outlook_list"
+            | "search_console_status"
+            | "search_console_sign_in"
+            | "search_console_cancel_sign_in"
+            | "search_console_sign_out"
+            | "search_console_set_config"
+            | "search_console_sites"
+            | "search_console_set_site"
+            | "search_console_stats"
+            | "search_console_inspect"
+            | "calendar_feed_add"
+            | "calendar_feed_remove"
+            | "calendar_sync"
+            | "ocr_copy_text"
+    )
+}
+
+fn oauth_command(
+    cmd: &str,
+    payload: &serde_json::Value,
+) -> Option<Result<serde_json::Value, String>> {
+    Some(match cmd {
+        "gmail_get_session" => Ok(gmail::get_session()),
+        "gmail_sign_out" => Ok(gmail::sign_out()),
+        "gmail_cancel_sign_in" => {
+            gmail::cancel_sign_in();
+            Ok(serde_json::Value::Null)
+        }
+        "gmail_set_config" => gmail::set_config(payload),
+        "gmail_get_config" => Ok(gmail::get_config()),
+        "gmail_sign_in" => gmail::sign_in(),
+        "gmail_get_unread" => gmail::get_unread(),
+        "gmail_list" => gmail::list(payload),
+
+        "outlook_get_session" => Ok(outlook::get_session()),
+        "outlook_sign_out" => Ok(outlook::sign_out()),
+        "outlook_device_start" => outlook::device_start(),
+        "outlook_device_poll" => Ok(outlook::device_poll(payload)),
+        "outlook_get_unread" => outlook::get_unread(),
+        "outlook_list" => outlook::list(payload),
+
+        "search_console_status" => Ok(search_console::status()),
+        "search_console_sign_in" => search_console::sign_in(),
+        "search_console_cancel_sign_in" => {
+            search_console::cancel_sign_in();
+            Ok(serde_json::Value::Null)
+        }
+        "search_console_sign_out" => Ok(search_console::sign_out()),
+        "search_console_set_config" => search_console::set_config(payload),
+        "search_console_sites" => search_console::sites(),
+        "search_console_set_site" => search_console::set_site(payload),
+        "search_console_stats" => search_console::stats(payload),
+        "search_console_inspect" => search_console::inspect(payload),
+        "ocr_copy_text" => ocr::copy_text(payload),
+        _ => return None,
+    })
+}
+
+/// IPC entry point that preserves provider errors as rejected promises. The
+/// public `handle_command` keeps its historical shape for internal callers.
+pub fn handle_command_result(
+    app: &AppHandle,
+    cmd: &str,
+    payload: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    if let Some(result) = oauth_command(cmd, payload) {
+        return result;
+    }
+    Ok(handle_command(app, cmd, payload))
+}
 
 /// `app_badges { on }` is a subscription, not a one-shot read. The frontend
 /// keeps the latest list it receives through `app-badges-changed`; polling here
@@ -195,6 +286,11 @@ pub fn reposition_dock(app: &AppHandle) {
                     target_y,
                     phys_w,
                     phys_h,
+                );
+                win32::sync_dock_appbar(
+                    hwnd.0 as win32::HWND,
+                    !win32::DOCK_IS_HIDDEN.load(std::sync::atomic::Ordering::SeqCst),
+                    win32::DOCK_AT_TOP.load(std::sync::atomic::Ordering::SeqCst),
                 );
             }
         }
@@ -348,6 +444,14 @@ fn set_dock_display(app: &AppHandle, payload: &serde_json::Value) -> serde_json:
     let _ = window.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
         x, y,
     )));
+    #[cfg(target_os = "windows")]
+    if let Ok(hwnd) = window.hwnd() {
+        win32::sync_dock_appbar(
+            hwnd.0 as win32::HWND,
+            !win32::DOCK_IS_HIDDEN.load(std::sync::atomic::Ordering::SeqCst),
+            win32::DOCK_AT_TOP.load(std::sync::atomic::Ordering::SeqCst),
+        );
+    }
     settings::save_settings(|settings| {
         settings.dock_display = Some(id.to_string());
         settings.dock_display_all = Some(false);
@@ -445,6 +549,9 @@ pub fn handle_command(
     cmd: &str,
     payload: &serde_json::Value,
 ) -> serde_json::Value {
+    if let Some(result) = oauth_command(cmd, payload) {
+        return result.unwrap_or_else(|error| serde_json::json!({ "error": error }));
+    }
     match cmd {
         "popover_ready" => {
             if let Ok(mut st) = POPOVER_STATE.lock() {
@@ -1509,7 +1616,14 @@ pub fn dispatch_command(cmd: &str, payload: &serde_json::Value) -> serde_json::V
             voice::voice_delete(id_or_path)
         }
         "voice_list" => voice::voice_list(),
-        "popover_follow_bar" | "appmenu_placement" | "set_taskbar_mode" => serde_json::Value::Null,
+        "appmenu_placement" => {
+            let bar_at_top = payload
+                .get("barAtTop")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false);
+            serde_json::json!({ "barAtTop": bar_at_top })
+        }
+        "popover_follow_bar" | "set_taskbar_mode" => serde_json::Value::Null,
         "set_hotkeys" => {
             // The bundle sends { bindings: [{ id, keys }] } and expects one
             // { id, error } entry per binding. The worker registers only
@@ -1624,7 +1738,19 @@ pub fn dispatch_command(cmd: &str, payload: &serde_json::Value) -> serde_json::V
                 { "name": "Pictures", "path": "Pictures" }
             ])
         }
-        "installer_stub_programs" => serde_json::json!([]),
+        "installer_stub_programs" => {
+            let stubs: Vec<String> = payload
+                .get("stubs")
+                .and_then(|value| value.as_array())
+                .map(|values| {
+                    values
+                        .iter()
+                        .filter_map(|value| value.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            win32::installer_stub_programs(&stubs)
+        }
         "jump_list" => jump_list::list(&payload),
         "app_badges_list" => serde_json::json!(taskbar_badges::list()),
         "show_app_window_thumbnails" => {
@@ -1727,7 +1853,7 @@ pub fn dispatch_command(cmd: &str, payload: &serde_json::Value) -> serde_json::V
             let shortcut = payload.get("shortcut").and_then(|value| value.as_str());
             serde_json::json!(win32::unpin_taskbar_app(target, args, shortcut))
         }
-        "windows_attention" => serde_json::Value::Null,
+        "windows_attention" => serde_json::json!(win32::attention_windows()),
         "win_shortcut" => serde_json::json!({
             "ok": false,
             "supported": false,
@@ -2183,8 +2309,13 @@ pub fn dispatch_command(cmd: &str, payload: &serde_json::Value) -> serde_json::V
             let tickers = crypto::get_crypto_tickers(&symbols);
             serde_json::to_value(tickers).unwrap_or(serde_json::json!([]))
         }
-        "service_status" | "revenue_status" | "revenue_snapshot" | "calendar_feeds"
-        | "social_accounts" => serde_json::json!([]),
+        "calendar_feeds" => calendar::feeds(),
+        "calendar_feed_add" => calendar::add(payload),
+        "calendar_feed_remove" => calendar::remove(payload),
+        "calendar_sync" => calendar::sync_all(),
+        "service_status" | "revenue_status" | "revenue_snapshot" | "social_accounts" => {
+            serde_json::json!([])
+        }
 
         // Read-only: the icons Explorer is currently showing, each with its
         // tooltip, owning app and a PNG copy of the icon. Clicks are not
@@ -2202,9 +2333,6 @@ pub fn dispatch_command(cmd: &str, payload: &serde_json::Value) -> serde_json::V
         | "social_connect_tiktok"
         | "social_connect_instagram"
         | "social_disconnect"
-        | "calendar_feed_add"
-        | "calendar_feed_remove"
-        | "calendar_sync"
         | "open_project_menu" => serde_json::Value::Null,
 
         "tray_icon_click" => serde_json::json!({
@@ -2406,16 +2534,7 @@ pub fn dispatch_command(cmd: &str, payload: &serde_json::Value) -> serde_json::V
         "github_fetch_overview" => github::github_fetch_overview(),
 
         // --- OpenCode, DataFast & Analytics ---
-        "opencode_usage" => {
-            serde_json::json!({
-                "status": "unsupported",
-                "fiveHourTokens": serde_json::Value::Null,
-                "sevenDayTokens": serde_json::Value::Null,
-                "costUsd": serde_json::Value::Null,
-                "topModel": serde_json::Value::Null,
-                "message": "OpenCode usage is not implemented in this build"
-            })
-        }
+        "opencode_usage" => opencode::usage(),
         "datafast_status" => {
             serde_json::json!({ "connected": false, "domain": serde_json::Value::Null })
         }
@@ -2442,42 +2561,6 @@ pub fn dispatch_command(cmd: &str, payload: &serde_json::Value) -> serde_json::V
         "claude_get_session" => serde_json::json!(false),
         "claude_local_usage" => claude_local::local_usage(),
         "whatsapp_state" => whatsapp::state(),
-        "gmail_get_session" | "gmail_sign_out" | "gmail_cancel_sign_in" | "gmail_set_config" => {
-            serde_json::Value::Null
-        }
-        "gmail_get_config" => serde_json::json!({ "clientId": "", "clientSecret": "" }),
-        "gmail_sign_in" => serde_json::json!({ "url": "https://accounts.google.com" }),
-        "gmail_get_unread" => serde_json::json!(0),
-        "gmail_list" => serde_json::json!([]),
-
-        "outlook_get_session" | "outlook_sign_out" => serde_json::Value::Null,
-        "outlook_device_start" => {
-            serde_json::json!({
-                "status": "error",
-                "message": "Outlook sign-in is not implemented in this build"
-            })
-        }
-        "outlook_device_poll" => serde_json::json!({
-            "status": "failed",
-            "message": "Outlook sign-in is not implemented in this build"
-        }),
-        "outlook_get_unread" => serde_json::json!(0),
-        "outlook_list" => serde_json::json!([]),
-
-        "search_console_status" => {
-            serde_json::json!({ "connected": false, "site": serde_json::Value::Null })
-        }
-        "search_console_sign_in"
-        | "search_console_cancel_sign_in"
-        | "search_console_sign_out"
-        | "search_console_set_config"
-        | "search_console_set_site" => serde_json::Value::Null,
-        "search_console_sites" => serde_json::json!([]),
-        "search_console_stats" => {
-            serde_json::json!({ "clicks": 0, "impressions": 0, "ctr": 0.0, "position": 0.0 })
-        }
-        "search_console_inspect" => serde_json::json!({}),
-
         "x_get_session" | "x_sign_in" | "x_sign_out" => serde_json::Value::Null,
         "x_fetch_profile" => {
             serde_json::json!({
@@ -2495,7 +2578,10 @@ pub fn dispatch_command(cmd: &str, payload: &serde_json::Value) -> serde_json::V
                 "log": "LumaBar clone v1.2.29 (rebuilt without DPAPI harvesting, key hooks or remote license calls)."
             })
         }
-        "ocr_copy_text" => serde_json::json!(""),
+        "ocr_copy_text" => match ocr::copy_text(payload) {
+            Ok(value) => value,
+            Err(error) => serde_json::json!({ "error": error }),
+        },
         "get_exchange_rate" => {
             let base = payload
                 .get("base")
@@ -3909,8 +3995,11 @@ mod tests {
     #[test]
     fn test_additional_command_signatures() {
         let opencode = dispatch_command("opencode_usage", &serde_json::Value::Null);
-        assert!(opencode["status"] == "unsupported");
-        assert!(opencode["sevenDayTokens"].is_null());
+        assert!(matches!(
+            opencode["status"].as_str(),
+            Some("ok") | Some("missing") | Some("error")
+        ));
+        assert!(opencode["sevenDayTokens"].is_number() || opencode["sevenDayTokens"].is_null());
 
         let df_status = dispatch_command("datafast_status", &serde_json::Value::Null);
         assert_eq!(df_status["connected"], false);

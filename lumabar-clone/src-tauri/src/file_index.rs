@@ -54,6 +54,7 @@ impl Default for IndexData {
 static DATA: OnceLock<Mutex<IndexData>> = OnceLock::new();
 static BUILDING: AtomicBool = AtomicBool::new(false);
 static SCANNED: AtomicU64 = AtomicU64::new(0);
+static WATCH_STARTED: std::sync::Once = std::sync::Once::new();
 
 /// The enabled flag is process-wide, so tests in this module and in
 /// `commands::tests` must not toggle it concurrently.
@@ -336,6 +337,68 @@ pub fn start_build() {
     });
 }
 
+/// Watch each fixed drive for name/content changes and rebuild the index after
+/// the burst settles. This is the live update behind Search typing a file that
+/// was created or renamed after the first scan. The build is debounced and a
+/// watcher failure is silently ignored: the manual rebuild still works.
+pub fn init() {
+    WATCH_STARTED.call_once(|| {
+        for root in scan_roots() {
+            std::thread::spawn(move || watch_root(root));
+        }
+    });
+}
+
+fn watch_root(root: PathBuf) {
+    let root_text = root.to_string_lossy().to_string();
+    let wide = win32::to_wide(&root_text);
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_LIST_DIRECTORY,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            0,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle == 0 {
+        return;
+    }
+    let mut buffer = [0u8; 16 * 1024];
+    loop {
+        let mut returned = 0u32;
+        let ok = unsafe {
+            ReadDirectoryChangesW(
+                handle,
+                buffer.as_mut_ptr() as *mut std::ffi::c_void,
+                buffer.len() as u32,
+                1,
+                FILE_NOTIFY_CHANGE_FILE_NAME
+                    | FILE_NOTIFY_CHANGE_DIR_NAME
+                    | FILE_NOTIFY_CHANGE_LAST_WRITE
+                    | FILE_NOTIFY_CHANGE_SIZE,
+                &mut returned,
+                std::ptr::null_mut(),
+                None,
+            )
+        };
+        if ok == 0 {
+            break;
+        }
+        // One copy or save can raise several notifications; wait for the burst
+        // to finish before paying for a full index rebuild.
+        std::thread::sleep(std::time::Duration::from_millis(900));
+        if lock().enabled {
+            start_build();
+        }
+    }
+    unsafe {
+        CloseHandle(handle);
+    }
+}
+
 fn scan_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     for letter in b'C'..=b'Z' {
@@ -455,7 +518,41 @@ fn is_excluded_path(path: &str, exclusions: &[String]) -> bool {
 #[link(name = "kernel32")]
 extern "system" {
     fn GetDriveTypeW(lpRootPathName: *const u16) -> u32;
+    fn CreateFileW(
+        lpFileName: *const u16,
+        dwDesiredAccess: u32,
+        dwShareMode: u32,
+        lpSecurityAttributes: *mut std::ffi::c_void,
+        dwCreationDisposition: u32,
+        dwFlagsAndAttributes: u32,
+        hTemplateFile: isize,
+    ) -> isize;
+    fn ReadDirectoryChangesW(
+        hDirectory: isize,
+        lpBuffer: *mut std::ffi::c_void,
+        nBufferLength: u32,
+        bWatchSubtree: i32,
+        dwNotifyFilter: u32,
+        lpBytesReturned: *mut u32,
+        lpOverlapped: *mut std::ffi::c_void,
+        lpCompletionRoutine: Option<
+            unsafe extern "system" fn(u32, u32, *mut std::ffi::c_void) -> (),
+        >,
+    ) -> i32;
+    fn CloseHandle(hObject: isize) -> i32;
 }
+
+const FILE_LIST_DIRECTORY: u32 = 0x0001;
+const FILE_SHARE_READ: u32 = 0x0001;
+const FILE_SHARE_WRITE: u32 = 0x0002;
+const FILE_SHARE_DELETE: u32 = 0x0004;
+const OPEN_EXISTING: u32 = 3;
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+const FILE_NOTIFY_CHANGE_FILE_NAME: u32 = 0x0001;
+const FILE_NOTIFY_CHANGE_DIR_NAME: u32 = 0x0002;
+const FILE_NOTIFY_CHANGE_SIZE: u32 = 0x0008;
+const FILE_NOTIFY_CHANGE_LAST_WRITE: u32 = 0x0010;
+const INVALID_HANDLE_VALUE: isize = -1;
 
 #[cfg(test)]
 mod tests {
